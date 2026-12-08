@@ -1447,4 +1447,44 @@ func TestRound17PlaygroundSlotMidPostDebitDupNullLegacyProxyAndRollbackResume(t 
 	} else {
 		a.endWork()
 	}
+
+	// 5. Round 20 regressions:
+	// - Non-string ignored PROXY_URL / proxy-url must not reject valid canonical proxy_url.
+	if p, ok, err := juice.ParseStoredAuth([]byte(`{"type":"juice","api_key":"ms_live_real_key_1234567","proxy_url":"direct","PROXY_URL":42,"proxy-url":99}`)); !ok || err != nil || p.ProxyURL != "direct" {
+		t.Fatalf("ignored non-string proxy aliases broke ParseStoredAuth: ok=%v err=%v proxy=%q", ok, err, p.ProxyURL)
+	}
+	// - MarkUnknown must preserve live serverCooldownUntil and block admission/pick during cooldown.
+	_, fCD, _ := tr.BeginObservation("cd.json", "fp-cd", now)
+	tr.RecordAPIError("cd.json", "fp-cd", &juice.APIError{HTTPStatus: 429, Code: "TOO_MANY_REQUESTS", WireCode: "TOO_MANY_REQUESTS", RetryAfterSeconds: 60}, fCD, now)
+	tr.MarkUnknown("cd.json", fCD)
+	if tr.TryReserve("cd.json", "rCD", fCD, now.Add(5*time.Second)) {
+		t.Fatal("MarkUnknown cleared live 429 serverCooldownUntil")
+	}
+	// - Overlap recovery (needsReconcile) must block admission even after HeldCooldown expires until fresh RecordAccount.
+	if tr.TryReserve("one.json", "rLate", f1, now.Add(5*time.Minute)) {
+		t.Fatal("overlap needsReconcile allowed admission after HeldCooldown expired before fresh RecordAccount")
+	}
+	// - Intervening 429 (StateConcurrencyLimited) must NOT suppress local debit on completed job release.
+	_, f429d, _ := tr.BeginObservation("d429.json", "fp-429d", now)
+	tr.RecordAccount("d429.json", "d429", "ms_live_4...", "fp-429d", juice.AccountSnapshot{
+		Enabled: true, ActiveJobs: 0, Limits: juice.AccountLimits{MaxActiveJobs: &max2},
+		Credits: juice.AccountCredits{AvailableUSD: 1.2, BalanceUSD: 1.2, EstimatedPerDesignUSD: 0.6, DesignsLeft: 2},
+	}, f429d, now)
+	if !tr.TryReserve("d429.json", "rOk", f429d, now.Add(time.Second)) {
+		t.Fatal("rOk reserve failed")
+	}
+	tr.MarkReservationAccepted("d429.json", "rOk", f429d, now.Add(2*time.Second))
+	tr.RecordAPIError("d429.json", "fp-429d", &juice.APIError{HTTPStatus: 429, Code: "TOO_MANY_REQUESTS", WireCode: "TOO_MANY_REQUESTS", RetryAfterSeconds: 30}, f429d, now.Add(3*time.Second))
+	tr.ReleaseReservation("d429.json", "rOk", f429d, now.Add(4*time.Second))
+	if st, _ := tr.Get("d429.json", now.Add(4*time.Second)); st.DesignsLeft != 1 || st.State != juice.StateConcurrencyLimited {
+		t.Fatalf("expected debit to DesignsLeft=1 while preserving StateConcurrencyLimited, got %+v", st)
+	}
+	// - Provisional reconciliation adoption (no verified RecordAccount) must NOT prevent same-pass Prune on deletion.
+	invProv, seqProv, _ := tr.BeginInventorySnapshot()
+	preProv, _ := tr.BeginRefreshObservation("prov.json", seqProv, now.Add(time.Second))
+	_, _, _ = tr.AdoptKeyWithFence("prov.json", "fp-prov", preProv, now.Add(2*time.Second))
+	tr.Prune(map[string]struct{}{}, invProv, seqProv, now.Add(time.Second))
+	if _, exists := tr.Get("prov.json", now.Add(3*time.Second)); exists {
+		t.Fatal("provisional adoption prevented same-pass Prune after file deletion")
+	}
 }

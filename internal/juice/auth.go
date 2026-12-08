@@ -21,12 +21,11 @@ const ProviderID = "juice"
 var apiKeyPattern = regexp.MustCompile(`^ms_live_[A-Za-z0-9_-]{8,240}$`)
 
 type StoredAuth struct {
-	Type           string `json:"type"`
-	APIKey         string `json:"api_key"`
-	Label          string `json:"label,omitempty"`
-	ProxyURL       string `json:"proxy_url,omitempty"`
-	LegacyProxyURL string `json:"proxy-url,omitempty"`
-	Disabled       bool   `json:"disabled,omitempty"`
+	Type     string `json:"type"`
+	APIKey   string `json:"api_key"`
+	Label    string `json:"label,omitempty"`
+	ProxyURL string `json:"proxy_url,omitempty"`
+	Disabled bool   `json:"disabled,omitempty"`
 }
 
 func ValidateAPIKey(key string) (string, error) {
@@ -144,11 +143,19 @@ func ParseStoredAuth(raw []byte) (StoredAuth, bool, error) {
 	if apiKeyAliases > 1 {
 		return StoredAuth{}, true, errors.New("juice auth JSON must not contain duplicate api_key fields")
 	}
-	var auth StoredAuth
-	if err := json.Unmarshal(raw, &auth); err != nil {
+	// Decode fields explicitly so ignored proxy aliases/case variants (e.g.
+	// PROXY_URL: 42 or proxy-url: 42 when canonical proxy_url is present) cannot
+	// fail validation.
+	var base struct {
+		Type     string `json:"type"`
+		APIKey   string `json:"api_key"`
+		Label    string `json:"label,omitempty"`
+		Disabled bool   `json:"disabled,omitempty"`
+	}
+	if err := json.Unmarshal(raw, &base); err != nil {
 		return StoredAuth{}, true, fmt.Errorf("invalid juice auth JSON: %w", err)
 	}
-	key, err := ValidateAPIKey(auth.APIKey)
+	key, err := ValidateAPIKey(base.APIKey)
 	if err != nil {
 		return StoredAuth{}, true, err
 	}
@@ -166,12 +173,13 @@ func ParseStoredAuth(raw []byte) (StoredAuth, bool, error) {
 	if err != nil {
 		return StoredAuth{}, true, err
 	}
-	auth.Type = ProviderID
-	auth.APIKey = key
-	auth.Label = strings.TrimSpace(auth.Label)
-	auth.ProxyURL = proxyURL
-	auth.LegacyProxyURL = ""
-	return auth, true, nil
+	return StoredAuth{
+		Type:     ProviderID,
+		APIKey:   key,
+		Label:    strings.TrimSpace(base.Label),
+		ProxyURL: proxyURL,
+		Disabled: base.Disabled,
+	}, true, nil
 }
 
 // ExtractAPIKey strictly requires type == "juice" and a valid ms_live_... key so

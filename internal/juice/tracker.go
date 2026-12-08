@@ -53,8 +53,10 @@ type accountRecord struct {
 	credVersion              uint64
 	bornAtPruneSeq           uint64
 	watermark                time.Time // unified monotonic watermark across snapshots, errors, invalidations, and releases
+	lastVerifiedAt           time.Time // timestamp of last verified RecordAccount/RecordAPIError (not provisional adoption)
 	serverCooldownUntil      time.Time
 	pendingRegistrationUntil time.Time // grace window after handleAddAccount before CPA watcher ingests file
+	needsReconcile           bool      // true after ambiguous create/snapshot overlap until a fresh RecordAccount arrives
 	reservations             map[string]*reservationEntry
 }
 
@@ -183,6 +185,7 @@ func (t *Tracker) RecordAuthoritativeKey(authID, fingerprint string, now time.Ti
 		rec.credVersion++
 		rec.keyFingerprint = fingerprint
 		rec.serverCooldownUntil = time.Time{}
+		rec.needsReconcile = false
 		rec.watermark = now
 		rec.state = AccountState{
 			AuthID: authID,
@@ -369,6 +372,7 @@ func (t *Tracker) adoptKeyWithFence(authID, fingerprint string, preFence WriteFe
 		rec.credVersion++
 		rec.keyFingerprint = fingerprint
 		rec.serverCooldownUntil = time.Time{}
+		rec.needsReconcile = false
 		rec.watermark = now
 		rec.state = AccountState{
 			AuthID: authID,
@@ -423,6 +427,8 @@ func (t *Tracker) RecordAccount(authID, label, keyPrefix, fingerprint string, sn
 		rec.keyFingerprint = fingerprint
 	}
 	rec.watermark = startedAt
+	rec.lastVerifiedAt = startedAt
+	rec.needsReconcile = false
 
 	st := &rec.state
 	if label != "" {
@@ -530,6 +536,7 @@ func (t *Tracker) RecordAPIError(authID, fingerprint string, apiErr *APIError, f
 	switch {
 	case apiErr.HTTPStatus == 402 && apiErr.WireCode == "INSUFFICIENT_FUNDS":
 		rec.watermark = startedAt
+		rec.lastVerifiedAt = startedAt
 		st.LastError = apiErr.PublicMessage()
 		held, bal, inFlight, est := ClassifyInsufficientFunds(apiErr.Details)
 		if apiErr.Details != nil {
@@ -561,6 +568,7 @@ func (t *Tracker) RecordAPIError(authID, fingerprint string, apiErr *APIError, f
 
 	case apiErr.HTTPStatus == 429 && apiErr.WireCode == "TOO_MANY_REQUESTS":
 		rec.watermark = startedAt
+		rec.lastVerifiedAt = startedAt
 		st.LastError = apiErr.PublicMessage()
 		if apiErr.Details != nil {
 			if apiErr.Details.ActiveJobs != nil {
@@ -580,12 +588,14 @@ func (t *Tracker) RecordAPIError(authID, fingerprint string, apiErr *APIError, f
 
 	case apiErr.HTTPStatus == 401 && apiErr.WireCode == "UNAUTHORIZED":
 		rec.watermark = startedAt
+		rec.lastVerifiedAt = startedAt
 		st.LastError = apiErr.PublicMessage()
 		st.State = StateUnauthorized
 		st.CooldownUntil = now.Add(t.cfg.ExhaustedCooldown())
 
 	case apiErr.HTTPStatus == 403 && apiErr.WireCode == "PLATFORM_ACCESS_DISABLED":
 		rec.watermark = startedAt
+		rec.lastVerifiedAt = startedAt
 		st.LastError = apiErr.PublicMessage()
 		st.Enabled = false
 		st.State = StateDisabled
@@ -605,6 +615,11 @@ func (t *Tracker) TryReserve(authID, resID string, fence WriteFence, now time.Ti
 	}
 	rec := t.getOrCreateLocked(authID)
 	if fence.CredVersion == 0 || fence.CredVersion != rec.credVersion {
+		return false
+	}
+	// Never admit work during an active server Retry-After cooldown or while
+	// waiting for a post-overlap reconciliation snapshot.
+	if now.Before(rec.serverCooldownUntil) || rec.needsReconcile {
 		return false
 	}
 	if rec.state.State == StateUnknown || t.isExpiredCooldownLocked(rec, now) {
@@ -677,13 +692,13 @@ func (t *Tracker) ReleaseReservation(authID, resID string, fence WriteFence, fin
 		}
 		// Exact accounting across the 3 timing regimes relative to LastCheckedAt:
 		// 1. LastCheckedAt < entry.startedAt (or zero): snapshot predates create -> debit locally
-		//    (only when StateAvailable so a newer 402/401/403 balance or state is not double-debited).
+		//    when StateAvailable or StateConcurrencyLimited (429 supplies no balance, whereas 402
+		//    already updated BalanceUSD and 401/403 are terminal).
 		// 2. entry.startedAt <= LastCheckedAt < entry.acceptedAt: snapshot overlapped create
 		//    (ambiguous whether Juice had already held/charged this job) -> do not double-debit,
-		//    and if StateAvailable place in short StateHeld until post-release refreshAccountAsync
-		//    reconciles the authoritative balance (blocking premature admission).
+		//    and require a fresh RecordAccount (needsReconcile=true) before admitting new work.
 		// 3. LastCheckedAt >= entry.acceptedAt: snapshot postdates acceptance -> no local debit.
-		if rec.state.State == StateAvailable && !rec.state.BillingExempt {
+		if (rec.state.State == StateAvailable || rec.state.State == StateConcurrencyLimited) && !rec.state.BillingExempt {
 			if rec.state.LastCheckedAt.IsZero() || rec.state.LastCheckedAt.Before(entry.startedAt) {
 				cost := rec.state.EstimatedPerDesignUSD
 				if cost <= 0 {
@@ -694,13 +709,16 @@ func (t *Tracker) ReleaseReservation(authID, resID string, fence WriteFence, fin
 				}
 				rec.state.AvailableUSD = roundCents(math.Max(0, rec.state.AvailableUSD-cost))
 				rec.state.BalanceUSD = roundCents(math.Max(0, rec.state.BalanceUSD-cost))
-				if rec.state.DesignsLeft <= 0 {
+				if rec.state.DesignsLeft <= 0 && rec.state.State == StateAvailable {
 					rec.state.State = StateExhausted
 					rec.state.CooldownUntil = finishedAt.Add(t.cfg.ExhaustedCooldown())
 				}
 			} else if rec.state.LastCheckedAt.Before(entry.acceptedAt) {
-				rec.state.State = StateHeld
-				rec.state.CooldownUntil = finishedAt.Add(t.cfg.HeldCooldown())
+				rec.needsReconcile = true
+				if rec.state.State == StateAvailable {
+					rec.state.State = StateHeld
+					rec.state.CooldownUntil = finishedAt.Add(t.cfg.HeldCooldown())
+				}
 				rec.state.LastCheckedAt = time.Time{}
 			}
 		}
@@ -734,7 +752,6 @@ func (t *Tracker) MarkUnknown(authID string, fence WriteFence) {
 		Label:  rec.state.Label,
 		State:  StateUnknown,
 	}
-	rec.serverCooldownUntil = time.Time{}
 }
 
 func (t *Tracker) ShouldRefresh(authID string, now time.Time) bool {
@@ -799,7 +816,8 @@ func (t *Tracker) Prune(knownIDs map[string]struct{}, expectedInventoryVersion, 
 		}
 		// Never prune an account that received a newer verified observation after
 		// this inventory listing started (e.g. recreated & refreshed after transient ENOENT).
-		if !rec.watermark.IsZero() && rec.watermark.After(now) {
+		// Provisional adoptions during reconciliation do not update lastVerifiedAt.
+		if !rec.lastVerifiedAt.IsZero() && rec.lastVerifiedAt.After(now) {
 			continue
 		}
 		deleted = append(deleted, id)
@@ -817,6 +835,9 @@ func (t *Tracker) Prune(knownIDs map[string]struct{}, expectedInventoryVersion, 
 }
 
 func (t *Tracker) isExpiredCooldownLocked(rec *accountRecord, now time.Time) bool {
+	if rec.needsReconcile || now.Before(rec.serverCooldownUntil) {
+		return false
+	}
 	st := rec.state
 	if st.State != StateHeld && st.State != StateConcurrencyLimited && st.State != StateExhausted {
 		return false
@@ -878,6 +899,18 @@ func (t *Tracker) PickCandidate(candidates []Candidate, mixedProviders bool, now
 
 	for _, cand := range candidates {
 		rec, ok := t.accounts[cand.AuthID]
+		if ok && now.Before(rec.serverCooldownUntil) {
+			concurrencyCount++
+			unavailableIDs = append(unavailableIDs, cand.AuthID)
+			updateMinRetry(rec.serverCooldownUntil)
+			continue
+		}
+		if ok && rec.needsReconcile {
+			heldCount++
+			unavailableIDs = append(unavailableIDs, cand.AuthID)
+			updateMinRetry(now.Add(5 * time.Second))
+			continue
+		}
 		if !ok || rec.state.State == StateUnknown {
 			if ok && t.activeReservationsForVersionLocked(rec) > 0 {
 				heldCount++
