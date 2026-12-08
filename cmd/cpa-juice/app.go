@@ -514,12 +514,22 @@ func (a *application) handleAuthParse(raw []byte) []byte {
 	if !matched {
 		return okEnvelope(pluginapi.AuthParseResponse{Handled: false})
 	}
-	if len(req.RawJSON) > 64<<10 {
+	if len(req.RawJSON) > 1<<20 {
 		return errorEnvelope(&pluginabi.Error{
 			Code:       pluginabi.ErrorCodeRequestScoped,
-			Message:    "Juice auth file exceeds 64 KiB limit",
+			Message:    "Juice auth file exceeds 1 MiB limit",
 			HTTPStatus: http.StatusBadRequest,
 		})
+	}
+	var rawObj any
+	if err := json.Unmarshal(req.RawJSON, &rawObj); err == nil {
+		if escaped, mErr := json.Marshal(rawObj); mErr == nil && len(escaped) > (1<<20)-(8<<10) {
+			return errorEnvelope(&pluginabi.Error{
+				Code:       pluginabi.ErrorCodeRequestScoped,
+				Message:    "Juice auth file exceeds maximum persisted size after escaping",
+				HTTPStatus: http.StatusBadRequest,
+			})
+		}
 	}
 	if err != nil {
 		return errorEnvelope(&pluginabi.Error{
@@ -810,7 +820,9 @@ func (a *application) handleAuthRefresh(raw []byte) []byte {
 	}
 	_ = cfgGate
 
-	client, err := a.newClient(cfg, proxyURL, req.Host.ProxyURL, true)
+	usedProxy := a.resolveProxyURL(cfg, proxyURL, req.Host.ProxyURL, true)
+	preHostGen := a.hostSummaryGeneration()
+	client, err := juice.NewClientWithProxy(cfg.BaseURL, usedProxy)
 	if err != nil {
 		return errorEnvelope(&pluginabi.Error{
 			Code:       pluginabi.ErrorCodeRequestScoped,
@@ -834,18 +846,20 @@ func (a *application) handleAuthRefresh(raw []byte) []byte {
 	}
 	trackInPool := true
 	if a.host != nil {
-		postStatus := a.inspectCommittedKey(req.AuthID, fp)
+		postStatus, postProxy := a.inspectCommittedKeyWithProxy(req.AuthID, fp)
 		if postStatus == committedAuthDisabled {
 			trackInPool = false
 		} else if postStatus != committedAuthActive {
 			if wasPending && postStatus == committedAuthNotFound && a.tracker.IsPendingRegistration(req.AuthID, a.now()) {
-				if _, okDisk := a.verifyPendingDiskFile(req.AuthID, fp); !okDisk {
+				diskProxy, okDisk := a.verifyPendingDiskFile(req.AuthID, fp)
+				if !okDisk {
 					return errorEnvelope(&pluginabi.Error{
 						Code:       pluginabi.ErrorCodeRequestScoped,
 						Message:    "auth refresh superseded by newer or deleted credential",
 						HTTPStatus: http.StatusConflict,
 					})
 				}
+				postProxy = diskProxy
 			} else {
 				return errorEnvelope(&pluginabi.Error{
 					Code:       pluginabi.ErrorCodeRequestScoped,
@@ -853,6 +867,15 @@ func (a *application) handleAuthRefresh(raw []byte) []byte {
 					HTTPStatus: http.StatusConflict,
 				})
 			}
+		}
+		postCfg, _, _, _, _, _ := a.operationalHostSnapshot()
+		if trackInPool && (a.resolveProxyURL(postCfg, postProxy, req.Host.ProxyURL, true) != usedProxy ||
+			(strings.TrimSpace(req.Host.ProxyURL) == "" && strings.TrimSpace(postProxy) == "" && a.hostSummaryGeneration() != preHostGen)) {
+			return errorEnvelope(&pluginabi.Error{
+				Code:       pluginabi.ErrorCodeRequestScoped,
+				Message:    "auth refresh superseded by proxy or configuration change; retry",
+				HTTPStatus: http.StatusConflict,
+			})
 		}
 	}
 	if trackInPool && needsAdopt {
@@ -974,7 +997,9 @@ func (a *application) handleModelsForAuth(raw []byte) []byte {
 		}
 		canTrack := true
 		needsAdopt := !matched || !exists
-		if client, err := a.newClient(cfg, proxyURL, req.Host.ProxyURL, true); err == nil {
+		usedProxy := a.resolveProxyURL(cfg, proxyURL, req.Host.ProxyURL, true)
+		preHostGen := a.hostSummaryGeneration()
+		if client, err := juice.NewClientWithProxy(cfg.BaseURL, usedProxy); err == nil {
 			ctx, cancel := context.WithTimeout(baseCtx, 10*time.Second)
 			defer cancel()
 			if canTrack && (needsAdopt || a.tracker.ShouldRefresh(req.AuthID, a.now())) {
@@ -995,11 +1020,13 @@ func (a *application) handleModelsForAuth(raw []byte) []byte {
 						})
 					}
 				}
-				if a.host != nil && strings.TrimSpace(postProxy) != strings.TrimSpace(proxyURL) {
-					// Proxy changed during GetAccount: do not commit result from the
-					// superseded proxy, and switch to the new proxy for GetModels.
+				postCfg, _, _, _, _, _ := a.operationalHostSnapshot()
+				if a.host != nil && (a.resolveProxyURL(postCfg, postProxy, req.Host.ProxyURL, true) != usedProxy ||
+					(strings.TrimSpace(req.Host.ProxyURL) == "" && strings.TrimSpace(postProxy) == "" && a.hostSummaryGeneration() != preHostGen)) {
+					// Proxy or host summary changed during GetAccount: do not commit
+					// result from the superseded route, and switch for GetModels.
 					stillTrack = false
-					updatedClient, cErr := a.newClient(cfg, postProxy, req.Host.ProxyURL, true)
+					updatedClient, cErr := a.newClient(postCfg, postProxy, req.Host.ProxyURL, true)
 					if cErr != nil {
 						return okEnvelope(pluginapi.ModelResponse{
 							Provider: juice.ProviderID,
@@ -1856,7 +1883,9 @@ func (a *application) handleQuotaFetch(raw []byte) []byte {
 		trackInPool = true
 	}
 
-	client, err := a.newClient(cfg, proxyURL, req.Host.ProxyURL, true)
+	usedProxy := a.resolveProxyURL(cfg, proxyURL, req.Host.ProxyURL, true)
+	preHostGen := a.hostSummaryGeneration()
+	client, err := juice.NewClientWithProxy(cfg.BaseURL, usedProxy)
 	if err != nil {
 		return errorEnvelope(&pluginabi.Error{
 			Code:       pluginabi.ErrorCodeRequestScoped,
@@ -1902,7 +1931,9 @@ func (a *application) handleQuotaFetch(raw []byte) []byte {
 				})
 			}
 		}
-		if trackInPool && strings.TrimSpace(postProxy) != strings.TrimSpace(proxyURL) {
+		postCfg, _, _, _, _, _ := a.operationalHostSnapshot()
+		if trackInPool && (a.resolveProxyURL(postCfg, postProxy, req.Host.ProxyURL, true) != usedProxy ||
+			(strings.TrimSpace(req.Host.ProxyURL) == "" && strings.TrimSpace(postProxy) == "" && a.hostSummaryGeneration() != preHostGen)) {
 			return errorEnvelope(&pluginabi.Error{
 				Code:       pluginabi.ErrorCodeRequestScoped,
 				Message:    "quota fetch superseded by configuration or credential change; retry",
@@ -2041,7 +2072,9 @@ func (a *application) handleQuotaReset(raw []byte) []byte {
 		}
 	}
 
-	client, err := a.newClient(cfg, proxyURL, req.Host.ProxyURL, true)
+	usedProxy := a.resolveProxyURL(cfg, proxyURL, req.Host.ProxyURL, true)
+	preHostGen := a.hostSummaryGeneration()
+	client, err := juice.NewClientWithProxy(cfg.BaseURL, usedProxy)
 	if err != nil {
 		return okEnvelope(pluginapi.QuotaResetResponse{Success: false, Message: err.Error()})
 	}
@@ -2074,7 +2107,9 @@ func (a *application) handleQuotaReset(raw []byte) []byte {
 				})
 			}
 		}
-		if strings.TrimSpace(postProxy) != strings.TrimSpace(proxyURL) {
+		postCfg, _, _, _, _, _ := a.operationalHostSnapshot()
+		if a.resolveProxyURL(postCfg, postProxy, req.Host.ProxyURL, true) != usedProxy ||
+			(strings.TrimSpace(req.Host.ProxyURL) == "" && strings.TrimSpace(postProxy) == "" && a.hostSummaryGeneration() != preHostGen) {
 			return okEnvelope(pluginapi.QuotaResetResponse{
 				Success: false,
 				Message: "refresh was superseded by newer account state; retry",
@@ -2211,7 +2246,8 @@ func (a *application) handleAddAccount(baseCtx context.Context, body []byte) []b
 		}
 	}
 
-	client, err := a.newClient(cfg, verifyProxyURL, cachedProxy, true)
+	usedVerifyProxy := a.resolveProxyURL(cfg, verifyProxyURL, cachedProxy, true)
+	client, err := juice.NewClientWithProxy(cfg.BaseURL, usedVerifyProxy)
 	if err != nil {
 		return mgmtJSON(http.StatusBadRequest, map[string]string{"error": err.Error()})
 	}
@@ -2280,7 +2316,8 @@ func (a *application) handleAddAccount(baseCtx context.Context, body []byte) []b
 					}
 					isDisabled := f.Disabled || parsed.Disabled
 					var st juice.AccountState
-					if !isDisabled && origEpoch == a.tracker.Epoch() {
+					if !isDisabled && origEpoch == a.tracker.Epoch() && !a.isAwaitingHostSummary() &&
+						a.resolveProxyURL(cfg, parsed.ProxyURL, cachedProxy, true) == usedVerifyProxy {
 						_, fence, matched := a.tracker.BeginObservation(authID, fp, reqStartedAt)
 						if matched {
 							fence.Epoch = origEpoch
@@ -2292,6 +2329,12 @@ func (a *application) handleAddAccount(baseCtx context.Context, body []byte) []b
 								st = juice.BuildAccountState(authID, f.Label, prefix, &snap, cfg, a.now())
 							}
 						} else if curSt, ok := a.tracker.GetForKey(authID, fp, origEpoch, a.now()); ok {
+							st = curSt
+						} else {
+							st = juice.BuildAccountState(authID, f.Label, prefix, &snap, cfg, a.now())
+						}
+					} else if !isDisabled {
+						if curSt, ok := a.tracker.GetForKey(authID, fp, origEpoch, a.now()); ok {
 							st = curSt
 						} else {
 							st = juice.BuildAccountState(authID, f.Label, prefix, &snap, cfg, a.now())
@@ -2459,6 +2502,17 @@ func (a *application) handleAddAccount(baseCtx context.Context, body []byte) []b
 	if a.awaitingHostSummary || (a.cachedAuthDir != "" && normalizeDirPath(a.cachedAuthDir) != authDir) {
 		a.mu.RUnlock()
 		return mgmtJSON(http.StatusConflict, map[string]string{"error": "CPA auth directory changed while saving account; retry"})
+	}
+	if input.Replace && proxyURL == "" {
+		// Re-check disk directly (including unregistered concurrent uploads) so
+		// os.Rename cannot overwrite a concurrently saved proxy_url.
+		if rawDisk, rErr := readRegularFileLimited(candidatePath, 1<<20); rErr == nil {
+			if parsedDisk, isJuiceDisk, pErr := juice.ParseStoredAuth(rawDisk); pErr == nil && isJuiceDisk &&
+				juice.KeyFingerprint(parsedDisk.APIKey) == fp && strings.TrimSpace(parsedDisk.ProxyURL) != "" {
+				a.mu.RUnlock()
+				return mgmtJSON(http.StatusConflict, map[string]string{"error": "account was uploaded concurrently with a saved proxy; retry"})
+			}
+		}
 	}
 	preFence, _ := a.tracker.BeginRefreshObservation(fileName, 0, a.now())
 	var publishErr error
