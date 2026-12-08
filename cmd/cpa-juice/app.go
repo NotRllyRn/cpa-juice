@@ -94,21 +94,60 @@ func (a *application) operationalWithEpoch() (juice.Config, uint64, string, bool
 	return cfg, epoch, reason, ok
 }
 
-// operationalHostSnapshot atomically captures config, tracker epoch, cached
-// CPA host proxy, and awaitingHostSummary under a single lock.
-func (a *application) operationalHostSnapshot() (juice.Config, uint64, string, bool, string, bool) {
+type hostSnapshot struct {
+	cfg         juice.Config
+	epoch       uint64
+	cachedProxy string
+	awaiting    bool
+	hostGen     uint64
+	reason      string
+	operational bool
+}
+
+// operationalHostSnapshotFull atomically captures config, tracker epoch, cached
+// CPA host proxy, awaitingHostSummary, and hostSummaryGen under a single lock.
+func (a *application) operationalHostSnapshotFull() hostSnapshot {
 	a.mu.RLock()
 	defer a.mu.RUnlock()
 	if !a.hasValidConfig {
+		reason := "cpa-juice plugin is not configured"
 		if a.configErr != "" {
-			return a.cfg, 0, a.cachedHostProxy, a.awaitingHostSummary, "cpa-juice configuration invalid: " + a.configErr, false
+			reason = "cpa-juice configuration invalid: " + a.configErr
 		}
-		return a.cfg, 0, a.cachedHostProxy, a.awaitingHostSummary, "cpa-juice plugin is not configured", false
+		return hostSnapshot{
+			cfg:         a.cfg,
+			cachedProxy: a.cachedHostProxy,
+			awaiting:    a.awaitingHostSummary,
+			hostGen:     a.hostSummaryGen,
+			reason:      reason,
+			operational: false,
+		}
 	}
 	if !a.cfg.Enabled {
-		return a.cfg, 0, a.cachedHostProxy, a.awaitingHostSummary, "cpa-juice plugin is disabled", false
+		return hostSnapshot{
+			cfg:         a.cfg,
+			cachedProxy: a.cachedHostProxy,
+			awaiting:    a.awaitingHostSummary,
+			hostGen:     a.hostSummaryGen,
+			reason:      "cpa-juice plugin is disabled",
+			operational: false,
+		}
 	}
-	return a.cfg, a.tracker.Epoch(), a.cachedHostProxy, a.awaitingHostSummary, "", true
+	return hostSnapshot{
+		cfg:         a.cfg,
+		epoch:       a.tracker.Epoch(),
+		cachedProxy: a.cachedHostProxy,
+		awaiting:    a.awaitingHostSummary,
+		hostGen:     a.hostSummaryGen,
+		operational: true,
+	}
+}
+
+// operationalHostSnapshot atomically captures config, tracker epoch, cached
+// CPA host proxy, and awaitingHostSummary under a single lock.
+func (a *application) operationalHostSnapshot() (juice.Config, uint64, string, bool, string, bool) {
+	s := a.operationalHostSnapshotFull()
+	return s.cfg, s.epoch, s.cachedProxy, s.awaiting, s.reason, s.operational
 }
 
 // recordHostSummary updates cached host proxy (including clears to "") and auth-dir.
@@ -795,6 +834,7 @@ func (a *application) handleAuthRefresh(raw []byte) []byte {
 	prefix := juice.SanitizeKeyPrefix(apiKey)
 	// Use read-only PeekObservation before GetAccount so a later 409 disk check
 	// never leaves an untracked deleted account inserted in the pool.
+	preSnap := a.operationalHostSnapshotFull()
 	cfg, fence, matched := a.tracker.PeekObservation(req.AuthID, fp, a.now())
 	needsAdopt := false
 	wasPending := false
@@ -829,8 +869,20 @@ func (a *application) handleAuthRefresh(raw []byte) []byte {
 	}
 	_ = cfgGate
 
-	usedProxy := a.resolveProxyURL(cfg, proxyURL, req.Host.ProxyURL, true)
-	preHostGen := a.hostSummaryGeneration()
+	midSnap := a.operationalHostSnapshotFull()
+	if !midSnap.operational || (midSnap.awaiting && (!preSnap.awaiting || midSnap.epoch != preSnap.epoch)) || midSnap.cfg.BaseURL != cfg.BaseURL {
+		return errorEnvelope(&pluginabi.Error{
+			Code:       pluginabi.ErrorCodeRequestScoped,
+			Message:    "auth refresh superseded by proxy or configuration change; retry",
+			HTTPStatus: http.StatusConflict,
+		})
+	}
+	baseHostProxy := req.Host.ProxyURL
+	if midSnap.hostGen != preSnap.hostGen || (!midSnap.awaiting && strings.TrimSpace(midSnap.cachedProxy) != "" && strings.TrimSpace(baseHostProxy) == "") {
+		baseHostProxy = midSnap.cachedProxy
+	}
+	cfg = midSnap.cfg
+	usedProxy := a.resolveProxyURL(cfg, proxyURL, baseHostProxy, true)
 	client, err := juice.NewClientWithProxy(cfg.BaseURL, usedProxy)
 	if err != nil {
 		return errorEnvelope(&pluginabi.Error{
@@ -843,16 +895,6 @@ func (a *application) handleAuthRefresh(raw []byte) []byte {
 	defer cancel()
 
 	snap, err := client.GetAccount(ctx, apiKey)
-	// Validate on-disk file BEFORE committing either an error or a snapshot to
-	// the tracker so a deleted/rotated/edited file never mutates pool state.
-	diskHash, diskErr := a.verifyRefreshDiskUnchanged(req.AuthID, req.Attributes, req.StorageJSON)
-	if diskErr != nil {
-		return errorEnvelope(&pluginabi.Error{
-			Code:       pluginabi.ErrorCodeRequestScoped,
-			Message:    diskErr.Error(),
-			HTTPStatus: http.StatusConflict,
-		})
-	}
 	trackInPool := true
 	if a.host != nil {
 		postStatus, postProxy := a.inspectCommittedKeyWithProxy(req.AuthID, fp)
@@ -877,16 +919,27 @@ func (a *application) handleAuthRefresh(raw []byte) []byte {
 				})
 			}
 		}
-		postCfg, _, postCachedProxy, _, _, postOperational := a.operationalHostSnapshot()
-		postHostGen := a.hostSummaryGeneration()
-		if trackInPool && (!postOperational || postCfg.BaseURL != cfg.BaseURL ||
-			a.effectivePostProxy(postCfg, postProxy, req.Host.ProxyURL, postCachedProxy, preHostGen, postHostGen) != usedProxy) {
+		postSnap := a.operationalHostSnapshotFull()
+		if trackInPool && (!postSnap.operational || postSnap.cfg.BaseURL != cfg.BaseURL ||
+			(postSnap.awaiting && (!midSnap.awaiting || postSnap.epoch != midSnap.epoch)) ||
+			a.effectivePostProxy(postSnap.cfg, postProxy, baseHostProxy, postSnap.cachedProxy, midSnap.hostGen, postSnap.hostGen) != usedProxy) {
 			return errorEnvelope(&pluginabi.Error{
 				Code:       pluginabi.ErrorCodeRequestScoped,
 				Message:    "auth refresh superseded by proxy or configuration change; retry",
 				HTTPStatus: http.StatusConflict,
 			})
 		}
+	}
+	// Validate on-disk file AFTER inspectCommittedKeyWithProxy and BEFORE committing
+	// to the tracker or returning StorageJSON so a concurrent disk edit/disable/delete
+	// can never be undone by CPA persisting the old StorageJSON.
+	diskHash, diskErr := a.verifyRefreshDiskUnchanged(req.AuthID, req.Attributes, req.StorageJSON)
+	if diskErr != nil {
+		return errorEnvelope(&pluginabi.Error{
+			Code:       pluginabi.ErrorCodeRequestScoped,
+			Message:    diskErr.Error(),
+			HTTPStatus: http.StatusConflict,
+		})
 	}
 	if trackInPool && needsAdopt {
 		obsStartedAt := fence.StartedAt
@@ -998,14 +1051,13 @@ func (a *application) handleModelsForAuth(raw []byte) []byte {
 	if apiKey, proxyURL, err := juice.ExtractAPIKey(req.StorageJSON); err == nil {
 		fp := juice.KeyFingerprint(apiKey)
 		prefix := juice.SanitizeKeyPrefix(apiKey)
-		_, preEpoch, _, preAwaiting, _, preOperational := a.operationalHostSnapshot()
-		if !preOperational {
+		preSnap := a.operationalHostSnapshotFull()
+		if !preSnap.operational {
 			return okEnvelope(pluginapi.ModelResponse{
 				Provider: juice.ProviderID,
 				Models:   staticJuiceModels(),
 			})
 		}
-		preHostGen := a.hostSummaryGeneration()
 		cfg, fence, matched, exists := a.tracker.PeekObservationWithExists(req.AuthID, fp, a.now())
 		status, liveProxy := a.inspectCommittedKeyWithProxy(req.AuthID, fp)
 		wasPending := false
@@ -1028,22 +1080,18 @@ func (a *application) handleModelsForAuth(raw []byte) []byte {
 		}
 		canTrack := true
 		needsAdopt := !matched || !exists
-		midCfg, midEpoch, midCachedProxy, midAwaiting, _, midOperational := a.operationalHostSnapshot()
-		if !midOperational || (midAwaiting && (!preAwaiting || midEpoch != preEpoch)) {
+		midSnap := a.operationalHostSnapshotFull()
+		if !midSnap.operational || (midSnap.awaiting && (!preSnap.awaiting || midSnap.epoch != preSnap.epoch)) {
 			return okEnvelope(pluginapi.ModelResponse{
 				Provider: juice.ProviderID,
 				Models:   staticJuiceModels(),
 			})
 		}
-		midHostGen := a.hostSummaryGeneration()
 		baseHostProxy := req.Host.ProxyURL
-		if midHostGen != preHostGen || (!midAwaiting && strings.TrimSpace(midCachedProxy) != "" && strings.TrimSpace(baseHostProxy) == "") {
-			baseHostProxy = midCachedProxy
+		if midSnap.hostGen != preSnap.hostGen || (!midSnap.awaiting && strings.TrimSpace(midSnap.cachedProxy) != "" && strings.TrimSpace(baseHostProxy) == "") {
+			baseHostProxy = midSnap.cachedProxy
 		}
-		cfg = midCfg
-		preEpoch = midEpoch
-		preAwaiting = midAwaiting
-		preHostGen = midHostGen
+		cfg = midSnap.cfg
 		usedProxy := a.resolveProxyURL(cfg, proxyURL, baseHostProxy, true)
 		if client, err := juice.NewClientWithProxy(cfg.BaseURL, usedProxy); err == nil {
 			ctx, cancel := context.WithTimeout(baseCtx, 10*time.Second)
@@ -1066,26 +1114,25 @@ func (a *application) handleModelsForAuth(raw []byte) []byte {
 						})
 					}
 				}
-				postCfg, postEpoch, postCachedProxy, postAwaiting, _, postOperational := a.operationalHostSnapshot()
-				if !postOperational {
+				postSnap := a.operationalHostSnapshotFull()
+				if !postSnap.operational {
 					return okEnvelope(pluginapi.ModelResponse{
 						Provider: juice.ProviderID,
 						Models:   staticJuiceModels(),
 					})
 				}
-				if postAwaiting && (!preAwaiting || postEpoch != preEpoch) {
+				if postSnap.awaiting && (!midSnap.awaiting || postSnap.epoch != midSnap.epoch) {
 					return okEnvelope(pluginapi.ModelResponse{
 						Provider: juice.ProviderID,
 						Models:   staticJuiceModels(),
 					})
 				}
-				postHostGen := a.hostSummaryGeneration()
-				postEffectiveProxy := a.effectivePostProxy(postCfg, postProxy, baseHostProxy, postCachedProxy, preHostGen, postHostGen)
-				if postCfg.BaseURL != cfg.BaseURL || (a.host != nil && postEffectiveProxy != usedProxy) {
+				postEffectiveProxy := a.effectivePostProxy(postSnap.cfg, postProxy, baseHostProxy, postSnap.cachedProxy, midSnap.hostGen, postSnap.hostGen)
+				if postSnap.cfg.BaseURL != cfg.BaseURL || (a.host != nil && postEffectiveProxy != usedProxy) {
 					// Endpoint, proxy, or host summary changed during GetAccount: do not commit
 					// result from the superseded route, and switch for GetModels.
 					stillTrack = false
-					updatedClient, cErr := juice.NewClientWithProxy(postCfg.BaseURL, postEffectiveProxy)
+					updatedClient, cErr := juice.NewClientWithProxy(postSnap.cfg.BaseURL, postEffectiveProxy)
 					if cErr != nil {
 						return okEnvelope(pluginapi.ModelResponse{
 							Provider: juice.ProviderID,
@@ -1887,6 +1934,7 @@ func (a *application) handleQuotaFetch(raw []byte) []byte {
 	// concurrent key rotation cannot be undone by a paused verification.
 	// Defer AdoptVerifiedKey until after GetAccount + post-check so a mid-fetch
 	// disable or delete never leaves a provisional record in pool totals.
+	preSnap := a.operationalHostSnapshotFull()
 	cfg, fence, matched, exists := a.tracker.PeekObservationWithExists(req.AuthID, fp, a.now())
 	status, liveProxy := a.inspectCommittedKeyWithProxy(req.AuthID, fp)
 	if status == committedAuthKeyMismatch || status == committedAuthDisabledMismatch {
@@ -1942,8 +1990,20 @@ func (a *application) handleQuotaFetch(raw []byte) []byte {
 		trackInPool = true
 	}
 
-	usedProxy := a.resolveProxyURL(cfg, proxyURL, req.Host.ProxyURL, true)
-	preHostGen := a.hostSummaryGeneration()
+	midSnap := a.operationalHostSnapshotFull()
+	if !midSnap.operational || (midSnap.awaiting && (!preSnap.awaiting || midSnap.epoch != preSnap.epoch)) || midSnap.cfg.BaseURL != cfg.BaseURL {
+		return errorEnvelope(&pluginabi.Error{
+			Code:       pluginabi.ErrorCodeRequestScoped,
+			Message:    "quota fetch superseded by configuration or credential change; retry",
+			HTTPStatus: http.StatusConflict,
+		})
+	}
+	baseHostProxy := req.Host.ProxyURL
+	if midSnap.hostGen != preSnap.hostGen || (!midSnap.awaiting && strings.TrimSpace(midSnap.cachedProxy) != "" && strings.TrimSpace(baseHostProxy) == "") {
+		baseHostProxy = midSnap.cachedProxy
+	}
+	cfg = midSnap.cfg
+	usedProxy := a.resolveProxyURL(cfg, proxyURL, baseHostProxy, true)
 	client, err := juice.NewClientWithProxy(cfg.BaseURL, usedProxy)
 	if err != nil {
 		return errorEnvelope(&pluginabi.Error{
@@ -1990,10 +2050,10 @@ func (a *application) handleQuotaFetch(raw []byte) []byte {
 				})
 			}
 		}
-		postCfg, _, postCachedProxy, _, _, postOperational := a.operationalHostSnapshot()
-		postHostGen := a.hostSummaryGeneration()
-		if trackInPool && (!postOperational || postCfg.BaseURL != cfg.BaseURL ||
-			a.effectivePostProxy(postCfg, postProxy, req.Host.ProxyURL, postCachedProxy, preHostGen, postHostGen) != usedProxy) {
+		postSnap := a.operationalHostSnapshotFull()
+		if trackInPool && (!postSnap.operational || postSnap.cfg.BaseURL != cfg.BaseURL ||
+			(postSnap.awaiting && (!midSnap.awaiting || postSnap.epoch != midSnap.epoch)) ||
+			a.effectivePostProxy(postSnap.cfg, postProxy, baseHostProxy, postSnap.cachedProxy, midSnap.hostGen, postSnap.hostGen) != usedProxy) {
 			return errorEnvelope(&pluginabi.Error{
 				Code:       pluginabi.ErrorCodeRequestScoped,
 				Message:    "quota fetch superseded by configuration or credential change; retry",
@@ -2086,6 +2146,7 @@ func (a *application) handleQuotaReset(raw []byte) []byte {
 	}
 	fp := juice.KeyFingerprint(apiKey)
 	prefix := juice.SanitizeKeyPrefix(apiKey)
+	preSnap := a.operationalHostSnapshotFull()
 	cfg, fence, matched, exists := a.tracker.PeekObservationWithExists(req.AuthID, fp, a.now())
 	status, liveProxy := a.inspectCommittedKeyWithProxy(req.AuthID, fp)
 	if status == committedAuthDisabled {
@@ -2132,8 +2193,19 @@ func (a *application) handleQuotaReset(raw []byte) []byte {
 		}
 	}
 
-	usedProxy := a.resolveProxyURL(cfg, proxyURL, req.Host.ProxyURL, true)
-	preHostGen := a.hostSummaryGeneration()
+	midSnap := a.operationalHostSnapshotFull()
+	if !midSnap.operational || (midSnap.awaiting && (!preSnap.awaiting || midSnap.epoch != preSnap.epoch)) || midSnap.cfg.BaseURL != cfg.BaseURL {
+		return okEnvelope(pluginapi.QuotaResetResponse{
+			Success: false,
+			Message: "refresh was superseded by newer account state; retry",
+		})
+	}
+	baseHostProxy := req.Host.ProxyURL
+	if midSnap.hostGen != preSnap.hostGen || (!midSnap.awaiting && strings.TrimSpace(midSnap.cachedProxy) != "" && strings.TrimSpace(baseHostProxy) == "") {
+		baseHostProxy = midSnap.cachedProxy
+	}
+	cfg = midSnap.cfg
+	usedProxy := a.resolveProxyURL(cfg, proxyURL, baseHostProxy, true)
 	client, err := juice.NewClientWithProxy(cfg.BaseURL, usedProxy)
 	if err != nil {
 		return okEnvelope(pluginapi.QuotaResetResponse{Success: false, Message: err.Error()})
@@ -2167,10 +2239,10 @@ func (a *application) handleQuotaReset(raw []byte) []byte {
 				})
 			}
 		}
-		postCfg, _, postCachedProxy, _, _, postOperational := a.operationalHostSnapshot()
-		postHostGen := a.hostSummaryGeneration()
-		if !postOperational || postCfg.BaseURL != cfg.BaseURL ||
-			a.effectivePostProxy(postCfg, postProxy, req.Host.ProxyURL, postCachedProxy, preHostGen, postHostGen) != usedProxy {
+		postSnap := a.operationalHostSnapshotFull()
+		if !postSnap.operational || postSnap.cfg.BaseURL != cfg.BaseURL ||
+			(postSnap.awaiting && (!midSnap.awaiting || postSnap.epoch != midSnap.epoch)) ||
+			a.effectivePostProxy(postSnap.cfg, postProxy, baseHostProxy, postSnap.cachedProxy, midSnap.hostGen, postSnap.hostGen) != usedProxy {
 			return okEnvelope(pluginapi.QuotaResetResponse{
 				Success: false,
 				Message: "refresh was superseded by newer account state; retry",
@@ -2325,6 +2397,20 @@ func (a *application) handleAddAccount(baseCtx context.Context, hostCallbackID s
 		}
 	}
 
+	midSnap := a.operationalHostSnapshotFull()
+	if !midSnap.operational {
+		return mgmtJSON(http.StatusServiceUnavailable, map[string]string{"error": midSnap.reason})
+	}
+	if midSnap.awaiting {
+		return mgmtJSON(http.StatusServiceUnavailable, map[string]string{
+			"error": "CPA host configuration refresh in progress after reload; retry",
+		})
+	}
+	if midSnap.epoch != origEpoch {
+		return mgmtJSON(http.StatusConflict, map[string]string{"error": "plugin configuration changed while verifying account; retry"})
+	}
+	cfg = midSnap.cfg
+	cachedProxy = midSnap.cachedProxy
 	usedVerifyProxy := a.resolveProxyURL(cfg, verifyProxyURL, cachedProxy, true)
 	client, err := juice.NewClientWithProxy(cfg.BaseURL, usedVerifyProxy)
 	if err != nil {
@@ -2532,15 +2618,21 @@ func (a *application) handleAddAccount(baseCtx context.Context, hostCallbackID s
 	// never visible in authDir; then publish via os.Link (atomic no-clobber) for
 	// replace=false or os.Rename (atomic replace) for replace=true.
 	candidatePath := filepath.Join(authDir, fileName)
+	var initialTargetInfo os.FileInfo
+	initialTargetExisted := false
 	if input.Replace {
 		info, err := os.Lstat(candidatePath)
 		if err != nil && !os.IsNotExist(err) {
 			return mgmtJSON(http.StatusInternalServerError, map[string]string{"error": "failed to inspect existing auth file"})
 		}
-		if err == nil && !info.Mode().IsRegular() {
-			return mgmtJSON(http.StatusBadRequest, map[string]string{
-				"error": fmt.Sprintf("refusing to replace non-regular target %s", fileName),
-			})
+		if err == nil {
+			if !info.Mode().IsRegular() {
+				return mgmtJSON(http.StatusBadRequest, map[string]string{
+					"error": fmt.Sprintf("refusing to replace non-regular target %s", fileName),
+				})
+			}
+			initialTargetExisted = true
+			initialTargetInfo = info
 		}
 	}
 	tmpFile, err := os.CreateTemp(authDir, ".juice-tmp-*")
@@ -2628,7 +2720,8 @@ func (a *application) handleAddAccount(baseCtx context.Context, hostCallbackID s
 			return errStopWalk
 		}
 		parsedDisk, isJuiceDisk, pErr := juice.ParseStoredAuth(rawDisk)
-		if isJuiceDisk && (pErr != nil || juice.KeyFingerprint(parsedDisk.APIKey) == fp) {
+		if isJuiceDisk && ((pErr == nil && juice.KeyFingerprint(parsedDisk.APIKey) == fp) ||
+			(pErr != nil && (parsedDisk.APIKey == "" || juice.KeyFingerprint(parsedDisk.APIKey) == fp))) {
 			finalScanConflict = "account was uploaded concurrently; retry"
 			return errStopWalk
 		}
@@ -2642,38 +2735,31 @@ func (a *application) handleAddAccount(baseCtx context.Context, hostCallbackID s
 		a.mu.RUnlock()
 		return mgmtJSON(http.StatusConflict, map[string]string{"error": "unable to re-scan auth directory before saving; retry"})
 	}
-	if input.Replace {
-		// Re-check target identity, file type via Lstat (does not follow symlinks),
-		// and same-key concurrent uploads right before os.Rename for BOTH empty
-		// and non-empty proxy_url so a concurrent upload never loses its disabled
-		// flag, proxy_url, or metadata.
+	if input.Replace && initialTargetExisted {
+		// Re-check target identity against the initially inspected file via Lstat
+		// (does not follow symlinks) and reject same-key concurrent uploads so
+		// os.Rename cannot clobber a concurrent replacement with a different key
+		// or overwrite a concurrent same-key upload's disabled/proxy/metadata.
 		preInfo, lErr := os.Lstat(candidatePath)
-		if lErr != nil && !os.IsNotExist(lErr) {
+		if lErr != nil || !preInfo.Mode().IsRegular() || !os.SameFile(initialTargetInfo, preInfo) {
 			a.mu.RUnlock()
-			return mgmtJSON(http.StatusConflict, map[string]string{"error": "failed to re-inspect target auth file; retry"})
+			return mgmtJSON(http.StatusConflict, map[string]string{"error": "target auth file changed while saving account; retry"})
 		}
-		if lErr == nil && !preInfo.Mode().IsRegular() {
+		rawDisk, rErr := readRegularFileLimited(candidatePath, 1<<20)
+		if rErr != nil {
 			a.mu.RUnlock()
-			return mgmtJSON(http.StatusBadRequest, map[string]string{
-				"error": fmt.Sprintf("refusing to replace non-regular target %s", fileName),
-			})
+			return mgmtJSON(http.StatusConflict, map[string]string{"error": "target auth file changed while saving account; retry"})
 		}
-		if lErr == nil {
-			rawDisk, rErr := readRegularFileLimited(candidatePath, 1<<20)
-			if rErr != nil {
-				a.mu.RUnlock()
-				return mgmtJSON(http.StatusConflict, map[string]string{"error": "target auth file changed while saving account; retry"})
-			}
-			postInfo, postLErr := os.Lstat(candidatePath)
-			if postLErr != nil || !postInfo.Mode().IsRegular() || !os.SameFile(preInfo, postInfo) {
-				a.mu.RUnlock()
-				return mgmtJSON(http.StatusConflict, map[string]string{"error": "target auth file changed while saving account; retry"})
-			}
-			parsedDisk, isJuiceDisk, pErr := juice.ParseStoredAuth(rawDisk)
-			if isJuiceDisk && (pErr != nil || juice.KeyFingerprint(parsedDisk.APIKey) == fp) {
-				a.mu.RUnlock()
-				return mgmtJSON(http.StatusConflict, map[string]string{"error": "account was uploaded concurrently; retry"})
-			}
+		postInfo, postLErr := os.Lstat(candidatePath)
+		if postLErr != nil || !postInfo.Mode().IsRegular() || !os.SameFile(initialTargetInfo, postInfo) {
+			a.mu.RUnlock()
+			return mgmtJSON(http.StatusConflict, map[string]string{"error": "target auth file changed while saving account; retry"})
+		}
+		parsedDisk, isJuiceDisk, pErr := juice.ParseStoredAuth(rawDisk)
+		if isJuiceDisk && ((pErr == nil && juice.KeyFingerprint(parsedDisk.APIKey) == fp) ||
+			(pErr != nil && (parsedDisk.APIKey == "" || juice.KeyFingerprint(parsedDisk.APIKey) == fp))) {
+			a.mu.RUnlock()
+			return mgmtJSON(http.StatusConflict, map[string]string{"error": "account was uploaded concurrently; retry"})
 		}
 	}
 	if reqCtx.Err() != nil {
@@ -2682,7 +2768,7 @@ func (a *application) handleAddAccount(baseCtx context.Context, hostCallbackID s
 	}
 	preFence, _ := a.tracker.BeginRefreshObservation(fileName, 0, a.now())
 	var publishErr error
-	if !input.Replace {
+	if !input.Replace || !initialTargetExisted {
 		publishErr = os.Link(tmpPath, candidatePath)
 	} else {
 		publishErr = os.Rename(tmpPath, candidatePath)
@@ -2736,6 +2822,11 @@ func (a *application) handleAddAccount(baseCtx context.Context, hostCallbackID s
 			}
 			return mgmtJSON(http.StatusConflict, map[string]string{
 				"error": fmt.Sprintf("file %s already exists on disk; set replace=true to overwrite", fileName),
+			})
+		}
+		if input.Replace && !initialTargetExisted && os.IsExist(publishErr) {
+			return mgmtJSON(http.StatusConflict, map[string]string{
+				"error": "target auth file was created concurrently; retry",
 			})
 		}
 		if !input.Replace {
@@ -2987,7 +3078,8 @@ func (a *application) verifyPendingDiskFile(authID, fp string) (string, bool) {
 var errStopWalk = errors.New("stop walk")
 
 // walkAuthJSONFiles recursively walks rootDir for .json files (matching CPA's
-// filestore traversal), ignoring dot-prefixed temp files/directories.
+// filestore traversal, including dot-prefixed auth files/directories; temp files
+// like .juice-tmp-* are excluded by the .json suffix filter).
 func walkAuthJSONFiles(rootDir string, fn func(fullPath, relName string) error) error {
 	if rootDir == "" {
 		return nil
@@ -3000,13 +3092,10 @@ func walkAuthJSONFiles(rootDir string, fn func(fullPath, relName string) error) 
 			return walkErr
 		}
 		if d.IsDir() {
-			if path != rootDir && strings.HasPrefix(d.Name(), ".") {
-				return filepath.SkipDir
-			}
 			return nil
 		}
 		name := d.Name()
-		if strings.HasPrefix(name, ".") || !strings.HasSuffix(strings.ToLower(name), ".json") {
+		if !strings.HasSuffix(strings.ToLower(name), ".json") {
 			return nil
 		}
 		rel, relErr := filepath.Rel(rootDir, path)
@@ -3050,8 +3139,11 @@ func (a *application) findExistingProxyForKey(fp string) (string, error) {
 			}
 			parsed, isJuiceFile, pErr := juice.ParseStoredAuth(rawJSON)
 			if isJuiceFile && pErr != nil {
-				if parsed.APIKey != "" && juice.KeyFingerprint(parsed.APIKey) == fp {
-					return "", fmt.Errorf("existing Juice auth file for this key has invalid proxy configuration: %w", pErr)
+				if parsed.APIKey != "" {
+					if juice.KeyFingerprint(parsed.APIKey) == fp {
+						return "", fmt.Errorf("existing Juice auth file for this key has invalid proxy configuration: %w", pErr)
+					}
+					continue
 				}
 				return "", fmt.Errorf("existing Juice auth file is invalid: %w", pErr)
 			}
@@ -3079,9 +3171,12 @@ func (a *application) findExistingProxyForKey(fp string) (string, error) {
 			}
 			parsed, isJuiceFile, pErr := juice.ParseStoredAuth(rawJSON)
 			if isJuiceFile && pErr != nil {
-				if parsed.APIKey != "" && juice.KeyFingerprint(parsed.APIKey) == fp {
-					lookupErr = fmt.Errorf("existing Juice auth file for this key has invalid proxy configuration: %w", pErr)
-					return errStopWalk
+				if parsed.APIKey != "" {
+					if juice.KeyFingerprint(parsed.APIKey) == fp {
+						lookupErr = fmt.Errorf("existing Juice auth file for this key has invalid proxy configuration: %w", pErr)
+						return errStopWalk
+					}
+					return nil
 				}
 				lookupErr = fmt.Errorf("existing Juice auth file on disk is invalid: %w", pErr)
 				return errStopWalk
