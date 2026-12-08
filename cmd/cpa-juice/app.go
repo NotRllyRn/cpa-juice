@@ -2118,8 +2118,18 @@ func (a *application) handleAddAccount(baseCtx context.Context, body []byte) []b
 	if err != nil {
 		return mgmtJSON(http.StatusBadRequest, map[string]string{"error": err.Error()})
 	}
+	if len(proxyURL) > 2048 {
+		return mgmtJSON(http.StatusBadRequest, map[string]string{"error": "proxy_url must be 2048 bytes or fewer"})
+	}
+	fp := juice.KeyFingerprint(apiKey)
+	verifyProxyURL := proxyURL
+	if verifyProxyURL == "" {
+		if savedProxy := a.findExistingProxyForKey(fp); savedProxy != "" {
+			verifyProxyURL = savedProxy
+		}
+	}
 
-	client, err := a.newClient(cfg, proxyURL, cachedProxy, true)
+	client, err := a.newClient(cfg, verifyProxyURL, cachedProxy, true)
 	if err != nil {
 		return mgmtJSON(http.StatusBadRequest, map[string]string{"error": err.Error()})
 	}
@@ -2143,7 +2153,6 @@ func (a *application) handleAddAccount(baseCtx context.Context, body []byte) []b
 		label = snap.Auth.Name
 	}
 	fileName := juice.AuthFileName(snap.Auth.ID, apiKey)
-	fp := juice.KeyFingerprint(apiKey)
 	prefix := juice.SanitizeKeyPrefix(apiKey)
 
 	var listResp struct {
@@ -2251,6 +2260,9 @@ func (a *application) handleAddAccount(baseCtx context.Context, body []byte) []b
 	rawAuth, err := json.MarshalIndent(stored, "", "  ")
 	if err != nil {
 		return mgmtJSON(http.StatusInternalServerError, map[string]string{"error": "failed to encode auth file"})
+	}
+	if len(rawAuth) > 64<<10 {
+		return mgmtJSON(http.StatusBadRequest, map[string]string{"error": "serialized auth file exceeds size limit"})
 	}
 
 	// Mark save in-flight BEFORE writing to disk so background reconciler cannot
@@ -2492,13 +2504,32 @@ func (a *application) refreshAllAccounts(baseCtx context.Context) (int, []string
 			continue
 		}
 		prefix := juice.SanitizeKeyPrefix(apiKey)
-		curCfg, curEpoch, curHostProxy, awaiting, _, okOp := a.operationalHostSnapshot()
-		if !okOp || awaiting || curEpoch != listEpoch || curCfg.BaseURL != listCfg.BaseURL || a.hostSummaryGeneration() != listHostGen {
+		var (
+			curCfg       juice.Config
+			curHostProxy string
+			fence        juice.WriteFence
+			adopted      bool
+			staleReload  bool
+		)
+		a.mu.RLock()
+		if a.stopping || !a.hasValidConfig || !a.cfg.Enabled || a.awaitingHostSummary ||
+			a.hostSummaryGen != listHostGen || a.tracker.Epoch() != listEpoch || a.cfg.BaseURL != listCfg.BaseURL {
+			staleReload = true
+		} else {
+			curCfg = a.cfg
+			curHostProxy = a.cachedHostProxy
+			var obsCfg juice.Config
+			obsCfg, fence, adopted = a.tracker.AdoptKeyWithFence(t.authID, fp, preFence, a.now())
+			if !adopted || !obsCfg.Enabled || (fence.Epoch != 0 && fence.Epoch != listEpoch) || curCfg.BaseURL != obsCfg.BaseURL {
+				adopted = false
+			}
+		}
+		a.mu.RUnlock()
+		if staleReload {
 			completedInventory = false
 			break
 		}
-		obsCfg, fence, adopted := a.tracker.AdoptKeyWithFence(t.authID, fp, preFence, a.now())
-		if !adopted || !obsCfg.Enabled || (fence.Epoch != 0 && fence.Epoch != curEpoch) || curCfg.BaseURL != obsCfg.BaseURL {
+		if !adopted {
 			continue
 		}
 
@@ -2552,9 +2583,39 @@ func (a *application) refreshAllAccounts(baseCtx context.Context) (int, []string
 		}
 	}
 	if completedInventory && !savesActive && baseCtx.Err() == nil {
-		a.tracker.Prune(known, invVersion, listSeq, listStartedAt)
+		a.mu.RLock()
+		if !a.stopping && a.hasValidConfig && a.cfg.Enabled && !a.awaitingHostSummary &&
+			a.hostSummaryGen == listHostGen && a.tracker.Epoch() == listEpoch && a.cfg.BaseURL == listCfg.BaseURL {
+			a.tracker.Prune(known, invVersion, listSeq, listStartedAt)
+		}
+		a.mu.RUnlock()
 	}
 	return refreshed, errs
+}
+
+func (a *application) findExistingProxyForKey(fp string) string {
+	if fp == "" || a.host == nil {
+		return ""
+	}
+	var listResp struct {
+		Files []pluginapi.HostAuthFileEntry `json:"files"`
+	}
+	if err := a.host(pluginabi.MethodHostAuthList, struct{}{}, &listResp); err != nil {
+		return ""
+	}
+	for _, f := range listResp.Files {
+		if !strings.EqualFold(f.Provider, juice.ProviderID) && !strings.EqualFold(f.Type, juice.ProviderID) {
+			continue
+		}
+		rawJSON, err := a.readAuthJSON(f)
+		if err != nil {
+			continue
+		}
+		if parsed, isJuiceFile, err := juice.ParseStoredAuth(rawJSON); err == nil && isJuiceFile && juice.KeyFingerprint(parsed.APIKey) == fp {
+			return strings.TrimSpace(parsed.ProxyURL)
+		}
+	}
+	return ""
 }
 
 func (a *application) refreshAccountAsync(cfg juice.Config, origFence juice.WriteFence, authID, apiKey, effectiveProxy, prefix, fp string) {

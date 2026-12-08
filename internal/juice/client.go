@@ -670,9 +670,14 @@ func (c *Client) CreateGenerationWithCheck(ctx context.Context, apiKey string, r
 						cancelAttempt()
 					}
 				},
-				GotConn: func(httptrace.GotConnInfo) {
+				GotConn: func(info httptrace.GotConnInfo) {
 					if err := canAttempt(); err != nil {
 						guardErr.CompareAndSwap(nil, &err)
+						// Close the connection synchronously before roundTrip can queue
+						// any request headers (including Authorization) on the socket.
+						if info.Conn != nil {
+							_ = info.Conn.Close()
+						}
 						cancelAttempt()
 					}
 				},
