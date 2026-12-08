@@ -3,7 +3,7 @@
 #include <string.h>
 
 extern int goPluginInit(void);
-extern int goPluginCall(char* method, uint8_t* req, size_t len, cliproxy_buffer* out);
+extern int goPluginCall(int is_owner, char* method, uint8_t* req, size_t len, cliproxy_buffer* out);
 extern void goPluginFree(void* ptr, size_t len);
 extern void goPluginShutdown(void);
 
@@ -22,15 +22,16 @@ static int owner_slot = -1;
 static int draining = 0;
 
 static int c_plugin_call_slot(int slot, const char* method, const uint8_t* req, size_t len, cliproxy_buffer* out) {
-	if (method != NULL && (strcmp(method, "plugin.register") == 0 || strcmp(method, "plugin.configure") == 0)) {
-		pthread_mutex_lock(&host_api_mu);
-		if (slot >= 0 && slot < MAX_PLUGIN_SLOTS && slot == owner_slot && slot_active[slot] && slot_quiesced[slot]) {
-			// Active owner resumed (e.g. after hot-reload rollback).
-			slot_quiesced[slot] = 0;
-		}
-		pthread_mutex_unlock(&host_api_mu);
+	pthread_mutex_lock(&host_api_mu);
+	int is_owner = (slot >= 0 && slot < MAX_PLUGIN_SLOTS && slot == owner_slot && slot_active[slot]);
+	if (is_owner && slot_quiesced[slot] && method != NULL &&
+	    (strcmp(method, "plugin.register") == 0 || strcmp(method, "plugin.reconfigure") == 0)) {
+		// Active owner resumed (e.g. after hot-reload rollback).
+		slot_quiesced[slot] = 0;
 	}
-	int rc = goPluginCall((char*)method, (uint8_t*)req, len, out);
+	pthread_mutex_unlock(&host_api_mu);
+
+	int rc = goPluginCall(is_owner, (char*)method, (uint8_t*)req, len, out);
 	if (method != NULL && strcmp(method, "plugin.quiesce") == 0) {
 		pthread_mutex_lock(&host_api_mu);
 		if (slot >= 0 && slot < MAX_PLUGIN_SLOTS && slot_active[slot]) {

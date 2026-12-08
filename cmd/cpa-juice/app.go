@@ -275,13 +275,10 @@ func (a *application) isHostCallbackAlive(hostCallbackID string) bool {
 		"host_callback_id": hostCallbackID,
 	}, &openResp)
 	if err != nil {
-		msg := strings.ToLower(err.Error())
-		if strings.Contains(msg, "not open") || strings.Contains(msg, "closed") ||
-			strings.Contains(msg, "canceled") || strings.Contains(msg, "expired") ||
-			strings.Contains(msg, "not found") {
-			return false
-		}
-		return true
+		// host.http.operation_open is an in-process CPA bridge check; any error
+		// (closed, canceled, not found, callback instance mismatch, etc.) means
+		// the caller's callback is no longer usable.
+		return false
 	}
 	if openResp.OperationID != "" {
 		_ = a.host(pluginabi.MethodHostHTTPCancel, map[string]any{
@@ -1516,37 +1513,49 @@ func (a *application) handleQuotaFetch(raw []byte) []byte {
 	}
 	fp := juice.KeyFingerprint(apiKey)
 	prefix := juice.SanitizeKeyPrefix(apiKey)
-	cfg, fence, matched, exists := a.tracker.PeekObservationWithExists(req.AuthID, fp, a.now())
-	trackInPool := true
-	superseded := false
-	if !matched {
-		if a.verifyCommittedKey(req.AuthID, fp) {
-			if adoptedCfg, adoptedFence, adopted := a.tracker.AdoptVerifiedKey(req.AuthID, fp, fence, a.now()); adopted {
-				cfg = adoptedCfg
-				fence = adoptedFence
-			}
-		} else {
-			trackInPool = false
-			superseded = true
-		}
-	} else if !exists {
-		if a.host != nil && !a.verifyCommittedKey(req.AuthID, fp) {
-			// Untracked disabled or uncommitted CPA credential: return live quota
-			// without inserting it into pool totals.
-			trackInPool = false
-		} else {
-			cfg, fence, matched = a.tracker.BeginObservation(req.AuthID, fp, a.now())
-			if !matched {
-				if a.verifyCommittedKey(req.AuthID, fp) {
-					if adoptedCfg, adoptedFence, adopted := a.tracker.AdoptVerifiedKey(req.AuthID, fp, fence, a.now()); adopted {
-						cfg = adoptedCfg
-						fence = adoptedFence
-					}
+	status := a.inspectCommittedKey(req.AuthID, fp)
+	if status == committedAuthKeyMismatch {
+		return errorEnvelope(&pluginabi.Error{
+			Code:       pluginabi.ErrorCodeRequestScoped,
+			Message:    "quota fetch superseded by configuration or credential change; retry",
+			HTTPStatus: http.StatusConflict,
+		})
+	}
+	var (
+		cfg         juice.Config
+		fence       juice.WriteFence
+		trackInPool bool
+	)
+	if status == committedAuthDisabled {
+		// Disabled CPA credential (whether untracked, tracked pre-reconciliation,
+		// or pruned/tombstoned): return live quota without mutating pool totals.
+		cfg, _, _ = a.tracker.PeekObservation(req.AuthID, fp, a.now())
+		trackInPool = false
+	} else {
+		var matched bool
+		cfg, fence, matched = a.tracker.BeginObservation(req.AuthID, fp, a.now())
+		if !matched {
+			if status == committedAuthActive {
+				if adoptedCfg, adoptedFence, adopted := a.tracker.AdoptVerifiedKey(req.AuthID, fp, fence, a.now()); adopted {
+					cfg = adoptedCfg
+					fence = adoptedFence
+					trackInPool = true
 				} else {
-					trackInPool = false
-					superseded = true
+					return errorEnvelope(&pluginabi.Error{
+						Code:       pluginabi.ErrorCodeRequestScoped,
+						Message:    "quota fetch superseded by configuration or credential change; retry",
+						HTTPStatus: http.StatusConflict,
+					})
 				}
+			} else {
+				return errorEnvelope(&pluginabi.Error{
+					Code:       pluginabi.ErrorCodeRequestScoped,
+					Message:    "quota fetch superseded by configuration or credential change; retry",
+					HTTPStatus: http.StatusConflict,
+				})
 			}
+		} else {
+			trackInPool = true
 		}
 	}
 
@@ -1572,13 +1581,6 @@ func (a *application) handleQuotaFetch(raw []byte) []byte {
 	}
 
 	if !trackInPool {
-		if superseded {
-			return errorEnvelope(&pluginabi.Error{
-				Code:       pluginabi.ErrorCodeRequestScoped,
-				Message:    "quota fetch superseded by configuration or credential change; retry",
-				HTTPStatus: http.StatusConflict,
-			})
-		}
 		return okEnvelope(buildQuotaResponse(juice.BuildAccountState(req.AuthID, "", prefix, &snap, cfg, a.now())))
 	}
 	st, accepted := a.tracker.RecordAccount(req.AuthID, "", prefix, fp, snap, fence, a.now())
@@ -1628,39 +1630,36 @@ func (a *application) handleQuotaReset(raw []byte) []byte {
 	}
 	fp := juice.KeyFingerprint(apiKey)
 	prefix := juice.SanitizeKeyPrefix(apiKey)
-	cfg, fence, matched, exists := a.tracker.PeekObservationWithExists(req.AuthID, fp, a.now())
+	status := a.inspectCommittedKey(req.AuthID, fp)
+	if status == committedAuthDisabled {
+		return okEnvelope(pluginapi.QuotaResetResponse{
+			Success: false,
+			Message: "credential is disabled in CPA",
+		})
+	}
+	if status == committedAuthKeyMismatch {
+		return okEnvelope(pluginapi.QuotaResetResponse{
+			Success: false,
+			Message: "refresh was superseded by newer account state; retry",
+		})
+	}
+	cfg, fence, matched := a.tracker.BeginObservation(req.AuthID, fp, a.now())
 	if !matched {
-		if a.verifyCommittedKey(req.AuthID, fp) {
+		if status == committedAuthActive {
 			if adoptedCfg, adoptedFence, adopted := a.tracker.AdoptVerifiedKey(req.AuthID, fp, fence, a.now()); adopted {
 				cfg = adoptedCfg
 				fence = adoptedFence
-			}
-		} else {
-			return okEnvelope(pluginapi.QuotaResetResponse{
-				Success: false,
-				Message: "refresh was superseded by newer account state; retry",
-			})
-		}
-	} else if !exists {
-		if a.host != nil && !a.verifyCommittedKey(req.AuthID, fp) {
-			return okEnvelope(pluginapi.QuotaResetResponse{
-				Success: false,
-				Message: "credential is disabled or not active in CPA",
-			})
-		}
-		cfg, fence, matched = a.tracker.BeginObservation(req.AuthID, fp, a.now())
-		if !matched {
-			if a.verifyCommittedKey(req.AuthID, fp) {
-				if adoptedCfg, adoptedFence, adopted := a.tracker.AdoptVerifiedKey(req.AuthID, fp, fence, a.now()); adopted {
-					cfg = adoptedCfg
-					fence = adoptedFence
-				}
 			} else {
 				return okEnvelope(pluginapi.QuotaResetResponse{
 					Success: false,
 					Message: "refresh was superseded by newer account state; retry",
 				})
 			}
+		} else {
+			return okEnvelope(pluginapi.QuotaResetResponse{
+				Success: false,
+				Message: "refresh was superseded by newer account state; retry",
+			})
 		}
 	}
 
@@ -2183,18 +2182,26 @@ func (a *application) refreshAccountAsync(cfg juice.Config, origFence juice.Writ
 	}()
 }
 
-// verifyCommittedKey checks CPA's committed auth store to distinguish a real
-// committed key rotation (e.g. via CPA management upload) from a delayed caller
-// holding a stale pre-rotation key.
-func (a *application) verifyCommittedKey(authID, fingerprint string) bool {
+type committedAuthStatus int
+
+const (
+	committedAuthNotFound committedAuthStatus = iota
+	committedAuthActive
+	committedAuthDisabled
+	committedAuthKeyMismatch
+)
+
+// inspectCommittedKey checks CPA's committed auth store for authID and compares
+// its key fingerprint and disabled state.
+func (a *application) inspectCommittedKey(authID, fingerprint string) committedAuthStatus {
 	if authID == "" || fingerprint == "" || a.host == nil {
-		return false
+		return committedAuthNotFound
 	}
 	var listResp struct {
 		Files []pluginapi.HostAuthFileEntry `json:"files"`
 	}
 	if err := a.host(pluginabi.MethodHostAuthList, struct{}{}, &listResp); err != nil {
-		return false
+		return committedAuthNotFound
 	}
 	for _, f := range listResp.Files {
 		if !strings.EqualFold(f.Provider, juice.ProviderID) && !strings.EqualFold(f.Type, juice.ProviderID) {
@@ -2207,20 +2214,33 @@ func (a *application) verifyCommittedKey(authID, fingerprint string) bool {
 		if id != authID {
 			continue
 		}
-		if f.Disabled {
-			return false
-		}
 		rawJSON, err := a.readAuthJSON(f)
 		if err != nil {
-			return false
+			if f.Disabled {
+				return committedAuthDisabled
+			}
+			return committedAuthNotFound
 		}
 		k, _, err := juice.ExtractAPIKey(rawJSON)
 		if err != nil {
-			return false
+			return committedAuthKeyMismatch
 		}
-		return juice.KeyFingerprint(k) == fingerprint
+		if juice.KeyFingerprint(k) != fingerprint {
+			return committedAuthKeyMismatch
+		}
+		if f.Disabled {
+			return committedAuthDisabled
+		}
+		return committedAuthActive
 	}
-	return false
+	return committedAuthNotFound
+}
+
+// verifyCommittedKey checks CPA's committed auth store to distinguish a real
+// committed key rotation (e.g. via CPA management upload) from a delayed caller
+// holding a stale pre-rotation key.
+func (a *application) verifyCommittedKey(authID, fingerprint string) bool {
+	return a.inspectCommittedKey(authID, fingerprint) == committedAuthActive
 }
 
 func (a *application) emitStreamBounded(ctx context.Context, streamID string, payload []byte) error {

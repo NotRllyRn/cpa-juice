@@ -28,7 +28,7 @@ func goPluginInit() C.int {
 }
 
 //export goPluginCall
-func goPluginCall(method *C.char, req *C.uint8_t, n C.size_t, out *C.cliproxy_buffer) (rc C.int) {
+func goPluginCall(isOwner C.int, method *C.char, req *C.uint8_t, n C.size_t, out *C.cliproxy_buffer) (rc C.int) {
 	if out == nil {
 		return 1
 	}
@@ -51,11 +51,23 @@ func goPluginCall(method *C.char, req *C.uint8_t, n C.size_t, out *C.cliproxy_bu
 		}))
 		return 0
 	}
+	m := C.GoString(method)
+	if isOwner == 0 {
+		if m == pluginabi.MethodPluginShutdown || m == pluginabi.MethodPluginQuiesce {
+			writeResponse(out, okEnvelope(map[string]any{}))
+			return 0
+		}
+		writeResponse(out, errorEnvelope(&pluginabi.Error{
+			Code:       pluginabi.ErrorCodeRequestScoped,
+			Message:    "plugin client retired",
+			HTTPStatus: 503,
+		}))
+		return 0
+	}
 	var raw []byte
 	if n > 0 {
 		raw = C.GoBytes(unsafe.Pointer(req), C.int(n))
 	}
-	m := C.GoString(method)
 	writeResponse(out, app.handle(m, raw))
 	return 0
 }

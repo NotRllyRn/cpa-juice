@@ -187,9 +187,12 @@ def main() -> int:
     assert rpc_call(pA, "plugin.quiesce", {})["ok"]
     assert lib.cliproxy_plugin_init(ctypes.byref(host), ctypes.byref(pB)) == 0
     assert rpc_call(pB, "plugin.register", {"schema_version": 10, "config_yaml": ""})["ok"]
-    # Late ordinary RPC on retired client A while B owns the plugin.
+    # Late ordinary/executor RPCs on retired client A while B owns the plugin must be rejected (503)
+    # without reclaiming ownership or unquiescing A.
     late_pick = rpc_call(pA, "scheduler.pick", {"Provider": "codex", "Candidates": [{"ID": "c1", "Provider": "codex"}]})
-    assert late_pick["ok"] is True
+    assert late_pick["ok"] is False and late_pick["error"]["http_status"] == 503, late_pick
+    late_exec = rpc_call(pA, "executor.execute", {"AuthID": "juice-1.json"})
+    assert late_exec["ok"] is False and late_exec["error"]["http_status"] == 503, late_exec
     assert rpc_call(pB, "plugin.quiesce", {})["ok"]
     # Next same-image reload C must still succeed even though A was never shut down yet.
     assert lib.cliproxy_plugin_init(ctypes.byref(host), ctypes.byref(pC)) == 0
@@ -197,6 +200,16 @@ def main() -> int:
     pA.shutdown()
     pB.shutdown()
     pC.shutdown()
+
+    # 3. Round 29 regression: rollback via plugin.reconfigure must clear quiesced on the active owner
+    #    so a concurrent same-image init is rejected.
+    pRe, pBlocked = PluginAPI(), PluginAPI()
+    assert lib.cliproxy_plugin_init(ctypes.byref(host), ctypes.byref(pRe)) == 0
+    assert rpc_call(pRe, "plugin.register", {"schema_version": 10, "config_yaml": ""})["ok"]
+    assert rpc_call(pRe, "plugin.quiesce", {})["ok"]
+    assert rpc_call(pRe, "plugin.reconfigure", {"schema_version": 10, "config_yaml": ""})["ok"]
+    assert lib.cliproxy_plugin_init(ctypes.byref(host), ctypes.byref(pBlocked)) != 0
+    pRe.shutdown()
 
     # 2. 17+ sequential reloads + delayed shutdown of client 0 after partial unload
     #    must NOT recycle slot 0 or stop the newly loaded client.

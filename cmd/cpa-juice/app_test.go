@@ -1661,4 +1661,56 @@ func TestRound17PlaygroundSlotMidPostDebitDupNullLegacyProxyAndRollbackResume(t 
 	if sum := aDis.tracker.Summary(time.Now()); sum.TotalAccounts != 0 {
 		t.Fatalf("quota.reset added disabled CPA credential to pool totals: %+v", sum)
 	}
+
+	// Round 29 regressions:
+	// - Tracked credential disabled before reconciliation: quota.fetch must NOT update pool state and quota.reset must report Success=false.
+	_, fDisPre, _ := aDis.tracker.BeginObservation("dis.json", juice.KeyFingerprint("ms_live_disabled_key_12345"), time.Now())
+	aDis.tracker.RecordAccount("dis.json", "old", "ms_live_dis", juice.KeyFingerprint("ms_live_disabled_key_12345"), juice.AccountSnapshot{
+		Enabled: true,
+		Credits: juice.AccountCredits{AvailableUSD: 0, BalanceUSD: 0, DesignsLeft: 0, EstimatedPerDesignUSD: 0.60},
+	}, fDisPre, time.Now())
+	qPreEnv := callApp(t, aDis, pluginabi.MethodQuotaFetch, pluginapi.QuotaFetchRequest{
+		AuthID:      "dis.json",
+		Provider:    "juice",
+		StorageJSON: []byte(`{"type":"juice","api_key":"ms_live_disabled_key_12345"}`),
+	})
+	if !qPreEnv.OK {
+		t.Fatalf("quota.fetch on tracked-but-disabled credential failed: %+v", qPreEnv.Error)
+	}
+	if st, ok := aDis.tracker.Get("dis.json", time.Now()); !ok || st.DesignsLeft != 0 {
+		t.Fatalf("quota.fetch updated pool state for disabled credential before reconciliation: ok=%v st=%+v", ok, st)
+	}
+	qrPreEnv := callApp(t, aDis, pluginabi.MethodQuotaReset, pluginapi.QuotaResetRequest{
+		AuthID:      "dis.json",
+		Provider:    "juice",
+		StorageJSON: []byte(`{"type":"juice","api_key":"ms_live_disabled_key_12345"}`),
+	})
+	var qrPreResp pluginapi.QuotaResetResponse
+	_ = json.Unmarshal(qrPreEnv.Result, &qrPreResp)
+	if qrPreResp.Success {
+		t.Fatalf("quota.reset reported Success=true for disabled tracked credential: %+v", qrPreResp)
+	}
+	// - Pruned/tombstoned disabled credential: quota.fetch must STILL return live quota (not 409) without re-adding to pool.
+	pruneNow := time.Now().Add(time.Second)
+	pruneEpoch, listSeq, _ := aDis.tracker.BeginInventorySnapshot()
+	aDis.tracker.Prune(map[string]struct{}{}, pruneEpoch, listSeq, pruneNow)
+	qPrunedEnv := callApp(t, aDis, pluginabi.MethodQuotaFetch, pluginapi.QuotaFetchRequest{
+		AuthID:      "dis.json",
+		Provider:    "juice",
+		StorageJSON: []byte(`{"type":"juice","api_key":"ms_live_disabled_key_12345"}`),
+	})
+	if !qPrunedEnv.OK {
+		t.Fatalf("quota.fetch on pruned disabled credential discarded live response: %+v", qPrunedEnv.Error)
+	}
+	if sum := aDis.tracker.Summary(time.Now()); sum.TotalAccounts != 0 {
+		t.Fatalf("quota.fetch on pruned disabled credential re-added it to pool: %+v", sum)
+	}
+	// - isHostCallbackAlive must treat callback instance mismatch errors as not alive.
+	aMismatch := newApplication(func(method string, payload any, dst any) error {
+		return errors.New("callback instance mismatch")
+	})
+	defer aMismatch.stop()
+	if aMismatch.isHostCallbackAlive("cb-stale") {
+		t.Fatal("isHostCallbackAlive treated callback instance mismatch as alive")
+	}
 }
