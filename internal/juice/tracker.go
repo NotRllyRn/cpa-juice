@@ -198,7 +198,9 @@ func (t *Tracker) RecordAuthoritativeKey(authID, fingerprint string, now time.Ti
 
 // BeginObservation captures (Config, WriteFence) for an execution or quota read.
 // Unlike RecordAuthoritativeKey, it does NOT undo a rotation when a delayed
-// caller arrives holding an older fingerprint (returning matched=false instead).
+// caller arrives holding an older fingerprint (returning matched=false instead,
+// while still capturing the current CredVersion/PruneSeq so callers can safely
+// verify and call AdoptKeyWithFence).
 func (t *Tracker) BeginObservation(authID, fingerprint string, now time.Time) (Config, WriteFence, bool) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
@@ -207,11 +209,11 @@ func (t *Tracker) BeginObservation(authID, fingerprint string, now time.Time) (C
 		if rec.keyFingerprint == "" {
 			rec.keyFingerprint = fingerprint
 		} else if rec.keyFingerprint != fingerprint {
-			// Stale caller holding an older credential after rotation: do not
-			// clear the replacement wallet; return matched=false so writes are fenced.
+			// Stale caller or committed rotation not yet adopted: do not clear
+			// the current wallet; return matched=false with current fence.
 			return t.cfg, WriteFence{
 				Epoch:       t.epoch,
-				CredVersion: 0,
+				CredVersion: rec.credVersion,
 				PruneSeq:    t.pruneSeq,
 				StartedAt:   now,
 			}, false
@@ -220,6 +222,27 @@ func (t *Tracker) BeginObservation(authID, fingerprint string, now time.Time) (C
 	return t.cfg, WriteFence{
 		Epoch:       t.epoch,
 		CredVersion: rec.credVersion,
+		PruneSeq:    t.pruneSeq,
+		StartedAt:   now,
+	}, true
+}
+
+// BeginRefreshObservation captures a read-only pre-fence for background/manual
+// reconciliation WITHOUT creating an account record, and rejects stale listings
+// once a newer inventory snapshot has started.
+func (t *Tracker) BeginRefreshObservation(authID string, expectedListSeq uint64, now time.Time) (WriteFence, bool) {
+	t.mu.RLock()
+	defer t.mu.RUnlock()
+	if expectedListSeq != 0 && expectedListSeq != t.lastListSeq {
+		return WriteFence{}, false
+	}
+	var credVer uint64
+	if rec, ok := t.accounts[authID]; ok {
+		credVer = rec.credVersion
+	}
+	return WriteFence{
+		Epoch:       t.epoch,
+		CredVersion: credVer,
 		PruneSeq:    t.pruneSeq,
 		StartedAt:   now,
 	}, true

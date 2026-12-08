@@ -422,3 +422,94 @@ func TestRound5QuotaFractionAndEmitStreamCancelJoin(t *testing.T) {
 		t.Fatalf("expected invalid config to exclude Juice on mixed-provider route, got ok=%v resp=%+v", mixedEnv.OK, pickResp)
 	}
 }
+
+func TestRound7RotationFenceReplacementAndStaleRefreshNoResurrect(t *testing.T) {
+	// 1. Delayed verification (A -> B -> C): pre-fence captured while A was active must NOT adopt B after C is reconciled.
+	tr := juice.NewTracker(juice.DefaultConfig())
+	now := time.Now()
+	maxJobs := 12
+	_, fA, _ := tr.BeginObservation("slot.json", "fp-A", now)
+	tr.RecordAccount("slot.json", "slot", "ms_live_A...", "fp-A", juice.AccountSnapshot{
+		Enabled: true, Limits: juice.AccountLimits{MaxActiveJobs: &maxJobs},
+		Credits: juice.AccountCredits{AvailableUSD: 0, BalanceUSD: 0, EstimatedPerDesignUSD: 0.6, DesignsLeft: 0},
+	}, fA, now)
+	// Caller B arrives while A is active, gets matched=false + preFenceB.
+	_, preFenceB, matched := tr.BeginObservation("slot.json", "fp-B", now.Add(time.Second))
+	if matched {
+		t.Fatal("expected matched=false for B while A is active")
+	}
+	// Meanwhile, C is reconciled and funded.
+	_, fC := tr.RecordAuthoritativeKey("slot.json", "fp-C", now.Add(2*time.Second))
+	tr.RecordAccount("slot.json", "slot", "ms_live_C...", "fp-C", juice.AccountSnapshot{
+		Enabled: true, Limits: juice.AccountLimits{MaxActiveJobs: &maxJobs},
+		Credits: juice.AccountCredits{AvailableUSD: 3.0, BalanceUSD: 3.0, EstimatedPerDesignUSD: 0.6, DesignsLeft: 5},
+	}, fC, now.Add(2*time.Second))
+	// Delayed caller B finishes verifyCommittedKey and tries AdoptKeyWithFence(preFenceB) -> MUST fail!
+	if _, _, adopted := tr.AdoptKeyWithFence("slot.json", "fp-B", preFenceB, now.Add(3*time.Second)); adopted {
+		t.Fatal("delayed B verification rolled back newer funded C credential")
+	}
+	if st, ok := tr.Get("slot.json", now.Add(3*time.Second)); !ok || st.State != juice.StateAvailable || st.DesignsLeft != 5 {
+		t.Fatalf("expected C to remain available with 5 designs, got ok=%v st=%+v", ok, st)
+	}
+
+	// 2. Replacing an exhausted key under the same AuthID refreshes via model.for_auth so scheduler unblocks immediately.
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if r.URL.Path == "/mcp" {
+			_, _ = w.Write([]byte(`{"jsonrpc":"2.0","id":1,"result":{"structuredContent":{"auth":{"type":"api_key","id":"k_new","name":"funded","prefix":"ms_live_new"},"enabled":true,"active_jobs":0,"limits":{"max_active_jobs":12},"credits":{"available_usd":3,"balance_usd":3,"held_usd":0,"in_flight_designs":0,"estimated_per_design_usd":0.6,"designs_left":5,"billing_exempt":false}}}}`))
+			return
+		}
+		_, _ = w.Write([]byte(`{"models":[{"id":"juice-1","name":"Juice 1","aliases":["juice-latest"]}]}`))
+	}))
+	defer srv.Close()
+
+	committedKey := "ms_live_new_funded_key_12345"
+	host := func(method string, payload any, dst any) error {
+		switch method {
+		case pluginabi.MethodHostAuthList:
+			return json.Unmarshal([]byte(`{"files":[{"id":"slot.json","name":"slot.json","provider":"juice","type":"juice","auth_index":"idx-1"}]}`), dst)
+		case pluginabi.MethodHostAuthGet:
+			return json.Unmarshal([]byte(`{"json":{"type":"juice","api_key":"`+committedKey+`"}}`), dst)
+		}
+		return nil
+	}
+	a := newApplication(host)
+	defer a.stop()
+	_ = callApp(t, a, pluginabi.MethodPluginRegister, map[string]any{
+		"schema_version": pluginabi.SchemaVersion,
+		"config_yaml":    []byte("enabled: true\nbase_url: " + srv.URL + "\n"),
+	})
+	// Mark slot.json exhausted with old key.
+	_, fOld, _ := a.tracker.BeginObservation("slot.json", juice.KeyFingerprint("ms_live_old_empty_key_12345"), time.Now())
+	a.tracker.RecordAccount("slot.json", "slot", "ms_live_old...", juice.KeyFingerprint("ms_live_old_empty_key_12345"), juice.AccountSnapshot{
+		Enabled: true, Limits: juice.AccountLimits{MaxActiveJobs: &maxJobs},
+		Credits: juice.AccountCredits{AvailableUSD: 0, BalanceUSD: 0, EstimatedPerDesignUSD: 0.6, DesignsLeft: 0},
+	}, fOld, time.Now())
+	// CPA invokes model.for_auth with the newly uploaded funded key.
+	_ = callApp(t, a, pluginabi.MethodModelForAuth, pluginapi.AuthModelRequest{
+		AuthID:       "slot.json",
+		AuthProvider: "juice",
+		StorageJSON:  []byte(`{"type":"juice","api_key":"` + committedKey + `"}`),
+	})
+	// Scheduler must now pick slot.json instead of returning 503 juice_pool_exhausted!
+	pickEnv := callApp(t, a, pluginabi.MethodSchedulerPick, pluginapi.SchedulerPickRequest{
+		Candidates: []pluginapi.SchedulerAuthCandidate{{ID: "slot.json", Provider: "juice", Priority: 1}},
+	})
+	var pResp pluginapi.SchedulerPickResponse
+	_ = json.Unmarshal(pickEnv.Result, &pResp)
+	if !pickEnv.OK || !pResp.Handled || pResp.AuthID != "slot.json" {
+		t.Fatalf("expected funded replacement to be picked immediately after model.for_auth, got ok=%v err=%+v resp=%+v", pickEnv.OK, pickEnv.Error, pResp)
+	}
+
+	// 3. Older refresh listing {A, B} must NOT resurrect B after a newer refresh pruned B.
+	inv1, seq1, _ := a.tracker.BeginInventorySnapshot()
+	inv2, seq2, _ := a.tracker.BeginInventorySnapshot()
+	_ = inv1
+	a.tracker.Prune(map[string]struct{}{"slot.json": {}}, inv2, seq2)
+	if _, ok := a.tracker.BeginRefreshObservation("deleted-B.json", seq1, time.Now()); ok {
+		t.Fatal("expected stale refresh listSeq to be rejected by BeginRefreshObservation")
+	}
+	if _, exists := a.tracker.Get("deleted-B.json", time.Now()); exists {
+		t.Fatal("stale refresh resurrected deleted-B.json")
+	}
+}

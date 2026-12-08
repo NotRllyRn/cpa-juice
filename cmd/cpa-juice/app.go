@@ -507,7 +507,13 @@ func (a *application) handleAuthRefresh(raw []byte) []byte {
 	}
 	fp := juice.KeyFingerprint(apiKey)
 	prefix := juice.SanitizeKeyPrefix(apiKey)
-	cfg, fence, _ := a.tracker.BeginObservation(req.AuthID, fp, a.now())
+	cfg, fence, matched := a.tracker.BeginObservation(req.AuthID, fp, a.now())
+	if !matched && a.verifyCommittedKey(req.AuthID, fp) {
+		if adoptedCfg, adoptedFence, adopted := a.tracker.AdoptKeyWithFence(req.AuthID, fp, fence, a.now()); adopted {
+			cfg = adoptedCfg
+			fence = adoptedFence
+		}
+	}
 	_ = cfgGate
 
 	client, err := a.newClient(cfg, proxyURL, req.Host.ProxyURL)
@@ -575,10 +581,19 @@ func (a *application) handleModelsForAuth(raw []byte) []byte {
 		fp := juice.KeyFingerprint(apiKey)
 		prefix := juice.SanitizeKeyPrefix(apiKey)
 		cfg, fence, matched := a.tracker.BeginObservation(req.AuthID, fp, a.now())
+		rotated := false
+		if !matched && a.verifyCommittedKey(req.AuthID, fp) {
+			if adoptedCfg, adoptedFence, adopted := a.tracker.AdoptKeyWithFence(req.AuthID, fp, fence, a.now()); adopted {
+				cfg = adoptedCfg
+				fence = adoptedFence
+				matched = true
+				rotated = true
+			}
+		}
 		if client, err := a.newClient(cfg, proxyURL, req.Host.ProxyURL); err == nil {
 			ctx, cancel := context.WithTimeout(baseCtx, 10*time.Second)
 			defer cancel()
-			if matched && a.tracker.ShouldRefresh(req.AuthID, a.now()) {
+			if matched && (rotated || a.tracker.ShouldRefresh(req.AuthID, a.now())) {
 				if snap, err := client.GetAccount(ctx, apiKey); err == nil {
 					_, _ = a.tracker.RecordAccount(req.AuthID, snap.Auth.Name, prefix, fp, snap, fence, a.now())
 				} else {
@@ -746,9 +761,15 @@ func (a *application) handleExecutorExecute(raw []byte) []byte {
 		})
 	}
 	if !matched {
+		adopted := false
 		if a.verifyCommittedKey(req.AuthID, fp) {
-			cfg, fence = a.tracker.RecordAuthoritativeKey(req.AuthID, fp, a.now())
-		} else {
+			if adoptedCfg, adoptedFence, ok := a.tracker.AdoptKeyWithFence(req.AuthID, fp, fence, a.now()); ok {
+				cfg = adoptedCfg
+				fence = adoptedFence
+				adopted = true
+			}
+		}
+		if !adopted {
 			return errorEnvelope(&pluginabi.Error{
 				Code:              pluginabi.ErrorCodeTransientRateLimit,
 				Message:           "Juice credential was rotated; retry with current credential",
@@ -933,9 +954,15 @@ func (a *application) handleExecutorExecuteStream(raw []byte) []byte {
 		})
 	}
 	if !matched {
+		adopted := false
 		if a.verifyCommittedKey(req.AuthID, fp) {
-			cfg, fence = a.tracker.RecordAuthoritativeKey(req.AuthID, fp, a.now())
-		} else {
+			if adoptedCfg, adoptedFence, ok := a.tracker.AdoptKeyWithFence(req.AuthID, fp, fence, a.now()); ok {
+				cfg = adoptedCfg
+				fence = adoptedFence
+				adopted = true
+			}
+		}
+		if !adopted {
 			return errorEnvelope(&pluginabi.Error{
 				Code:              pluginabi.ErrorCodeTransientRateLimit,
 				Message:           "Juice credential was rotated; retry with current credential",
@@ -1170,7 +1197,13 @@ func (a *application) handleQuotaFetch(raw []byte) []byte {
 	}
 	fp := juice.KeyFingerprint(apiKey)
 	prefix := juice.SanitizeKeyPrefix(apiKey)
-	cfg, fence, _ := a.tracker.BeginObservation(req.AuthID, fp, a.now())
+	cfg, fence, matched := a.tracker.BeginObservation(req.AuthID, fp, a.now())
+	if !matched && a.verifyCommittedKey(req.AuthID, fp) {
+		if adoptedCfg, adoptedFence, adopted := a.tracker.AdoptKeyWithFence(req.AuthID, fp, fence, a.now()); adopted {
+			cfg = adoptedCfg
+			fence = adoptedFence
+		}
+	}
 
 	client, err := a.newClient(cfg, proxyURL, req.Host.ProxyURL)
 	if err != nil {
@@ -1233,7 +1266,13 @@ func (a *application) handleQuotaReset(raw []byte) []byte {
 	}
 	fp := juice.KeyFingerprint(apiKey)
 	prefix := juice.SanitizeKeyPrefix(apiKey)
-	cfg, fence, _ := a.tracker.BeginObservation(req.AuthID, fp, a.now())
+	cfg, fence, matched := a.tracker.BeginObservation(req.AuthID, fp, a.now())
+	if !matched && a.verifyCommittedKey(req.AuthID, fp) {
+		if adoptedCfg, adoptedFence, adopted := a.tracker.AdoptKeyWithFence(req.AuthID, fp, fence, a.now()); adopted {
+			cfg = adoptedCfg
+			fence = adoptedFence
+		}
+	}
 
 	client, err := a.newClient(cfg, proxyURL, req.Host.ProxyURL)
 	if err != nil {
@@ -1559,7 +1598,11 @@ func (a *application) refreshAllAccounts(baseCtx context.Context) (int, []string
 			completedInventory = false
 			break
 		}
-		_, preFence, _ := a.tracker.BeginObservation(t.authID, "", a.now())
+		preFence, ok := a.tracker.BeginRefreshObservation(t.authID, listSeq, a.now())
+		if !ok {
+			completedInventory = false
+			break
+		}
 		var getResp pluginapi.HostAuthGetResponse
 		if err := a.host(pluginabi.MethodHostAuthGet, pluginapi.HostAuthGetRequest{AuthIndex: t.entry.AuthIndex}, &getResp); err != nil {
 			a.tracker.MarkUnknown(t.authID, preFence)
