@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"net/http"
@@ -13,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/NotRllyRn/cpa-juice/internal/juice"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginabi"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginapi"
 )
@@ -96,6 +98,25 @@ func TestAccountAddNoClobberAndSymlinkRejection(t *testing.T) {
 	_ = json.Unmarshal(env.Result, &mr)
 	if mr.StatusCode != http.StatusBadRequest {
 		t.Fatalf("expected 400 refusing symlink replace, got %d: %s", mr.StatusCode, string(mr.Body))
+	}
+
+	// Replace=true on a regular file atomically replaces it on disk without host.auth.save!
+	_ = os.Remove(target)
+	if err := os.WriteFile(target, []byte(`{"old":true}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	env = callApp(t, a, pluginabi.MethodManagementHandle, pluginapi.ManagementRequest{
+		Method: http.MethodPost,
+		Path:   "/v0/management/cpa-juice/accounts",
+		Body:   []byte(`{"api_key":"ms_live_funded_key_1234567","replace":true}`),
+	})
+	_ = json.Unmarshal(env.Result, &mr)
+	if mr.StatusCode != http.StatusCreated {
+		t.Fatalf("expected 201 for atomic regular-file replace, got %d: %s", mr.StatusCode, string(mr.Body))
+	}
+	replaced, _ := os.ReadFile(target)
+	if !strings.Contains(string(replaced), "ms_live_funded_key_1234567") {
+		t.Fatalf("expected replaced file to contain new key, got %q", string(replaced))
 	}
 }
 
@@ -221,7 +242,8 @@ func TestEndToEndRegressions(t *testing.T) {
 		t.Fatalf("expected cached host proxy clear to overwrite old value, got %q", p)
 	}
 
-	// Single exhausted account hitting verified 402 returns 503 juice_pool_exhausted immediately.
+	// Exhausted account hitting verified 402 returns retryable transient_rate_limit (allowing CPA failover),
+	// and scheduler.pick subsequently rejects with 503 juice_pool_exhausted when no funded wallets remain.
 	emptyStorage := []byte(`{"type":"juice","api_key":"ms_live_empty_key_12345678","label":"empty"}`)
 	env = callApp(t, a, pluginabi.MethodExecutorExecute, map[string]any{
 		"AuthID":          "juice-empty.json",
@@ -230,8 +252,14 @@ func TestEndToEndRegressions(t *testing.T) {
 		"OriginalRequest": []byte(`{"model":"juice-1","messages":[{"role":"user","content":"Make a page"}]}`),
 		"StorageJSON":     emptyStorage,
 	})
-	if env.OK || env.Error == nil || env.Error.HTTPStatus != http.StatusServiceUnavailable || !strings.Contains(env.Error.Message, `"code":"juice_pool_exhausted"`) {
-		t.Fatalf("expected immediate 503 juice_pool_exhausted when last account hits 402, got ok=%v err=%+v", env.OK, env.Error)
+	if env.OK || env.Error == nil || env.Error.Code != pluginabi.ErrorCodeTransientRateLimit || !env.Error.Retryable {
+		t.Fatalf("expected retryable transient_rate_limit on verified 402, got ok=%v err=%+v", env.OK, env.Error)
+	}
+	pickEnv := callApp(t, a, pluginabi.MethodSchedulerPick, pluginapi.SchedulerPickRequest{
+		Candidates: []pluginapi.SchedulerAuthCandidate{{ID: "juice-empty.json", Provider: "juice", Priority: 1}},
+	})
+	if pickEnv.OK || pickEnv.Error == nil || pickEnv.Error.HTTPStatus != http.StatusServiceUnavailable || !strings.Contains(pickEnv.Error.Message, `"code":"juice_pool_exhausted"`) {
+		t.Fatalf("expected scheduler.pick 503 juice_pool_exhausted when all wallets exhausted, got ok=%v err=%+v", pickEnv.OK, pickEnv.Error)
 	}
 
 	// Disconnect during blocked poll interrupts HTTP I/O and invokes /cancel.
@@ -285,5 +313,47 @@ func TestEndToEndRegressions(t *testing.T) {
 		!strings.Contains(joined, `"usage":null`) || !strings.Contains(joined, `"model":"juice-1"`) ||
 		strings.Contains(joined, `"model":"juice-latest"`) || !strings.Contains(joined, "data: [DONE]") {
 		t.Fatalf("unexpected stream output: %s", joined)
+	}
+}
+
+func TestRound5QuotaFractionAndEmitStreamCancelJoin(t *testing.T) {
+	// Quota creditFraction must reflect AvailableUSD/BalanceUSD even when DesignsLeft == 0 ($0.50/$0.50).
+	resp := buildQuotaResponse(juice.AccountState{
+		Enabled:      true,
+		State:        juice.StateExhausted,
+		BalanceUSD:   0.50,
+		AvailableUSD: 0.50,
+		DesignsLeft:  0,
+	})
+	if len(resp.Groups) == 0 || len(resp.Groups[0].Buckets) == 0 || resp.Groups[0].Buckets[0].RemainingFraction != 1.0 {
+		t.Fatalf("expected RemainingFraction=1.0 for $0.50/$0.50 with 0 designs left, got %+v", resp.Groups)
+	}
+
+	// emitStreamBounded must close the stream and join the emit goroutine on ctx cancellation.
+	unblockEmit := make(chan struct{})
+	var closeCalled atomic.Bool
+	var emitExited atomic.Bool
+	host := func(method string, payload any, dst any) error {
+		switch method {
+		case pluginabi.MethodHostStreamEmit:
+			<-unblockEmit
+			emitExited.Store(true)
+			return errors.New("stream closed")
+		case pluginabi.MethodHostStreamClose:
+			if closeCalled.CompareAndSwap(false, true) {
+				close(unblockEmit)
+			}
+			return nil
+		}
+		return nil
+	}
+	a := newApplication(host)
+	defer a.stop()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel()
+	err := a.emitStreamBounded(ctx, "stream-cancel", []byte("data: {}\n\n"))
+	if !errors.Is(err, context.DeadlineExceeded) || !closeCalled.Load() || !emitExited.Load() {
+		t.Fatalf("expected emitStreamBounded to close stream and join emit goroutine; err=%v closed=%v exited=%v", err, closeCalled.Load(), emitExited.Load())
 	}
 }

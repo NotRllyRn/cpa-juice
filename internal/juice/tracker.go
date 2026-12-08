@@ -88,8 +88,6 @@ type PickResult struct {
 	ExcludeCandidates []string
 }
 
-// WriteFence fences async upstream responses against config/upstream changes,
-// in-place credential rotations, and out-of-order observation completion.
 type WriteFence struct {
 	Epoch       uint64
 	CredVersion uint64
@@ -102,6 +100,7 @@ type Tracker struct {
 	accounts         map[string]*accountRecord
 	epoch            uint64
 	inventoryVersion uint64
+	lastListSeq      uint64
 	savesInFlight    int
 	rrCursor         uint64
 	configError      string
@@ -139,12 +138,13 @@ func (t *Tracker) Epoch() uint64 {
 	return t.epoch
 }
 
-// SnapshotInventoryVersion returns the current inventory version and whether any
-// account save is currently in flight.
-func (t *Tracker) SnapshotInventoryVersion() (uint64, bool) {
-	t.mu.RLock()
-	defer t.mu.RUnlock()
-	return t.inventoryVersion, t.savesInFlight > 0
+// BeginInventorySnapshot captures the inventory version, assigns a monotonic
+// listing sequence, and reports whether any save is currently in flight.
+func (t *Tracker) BeginInventorySnapshot() (invVersion uint64, listSeq uint64, savesActive bool) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.lastListSeq++
+	return t.inventoryVersion, t.lastListSeq, t.savesInFlight > 0
 }
 
 func (t *Tracker) BeginSave() {
@@ -163,9 +163,9 @@ func (t *Tracker) EndSave() {
 	t.inventoryVersion++
 }
 
-// BeginObservation atomically synchronizes the credential fingerprint (bumping
-// credVersion on rotation and clearing stale state) and captures (Config, WriteFence).
-func (t *Tracker) BeginObservation(authID, fingerprint string, now time.Time) (Config, WriteFence) {
+// RecordAuthoritativeKey adopts a key fingerprint from an authoritative CPA
+// lifecycle source (auth.parse or handleAddAccount), bumping credVersion on rotation.
+func (t *Tracker) RecordAuthoritativeKey(authID, fingerprint string, now time.Time) (Config, WriteFence) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	rec := t.getOrCreateLocked(authID)
@@ -189,9 +189,36 @@ func (t *Tracker) BeginObservation(authID, fingerprint string, now time.Time) (C
 	}
 }
 
+// BeginObservation captures (Config, WriteFence) for an execution or quota read.
+// Unlike RecordAuthoritativeKey, it does NOT undo a rotation when a delayed
+// caller arrives holding an older fingerprint (returning matched=false instead).
+func (t *Tracker) BeginObservation(authID, fingerprint string, now time.Time) (Config, WriteFence, bool) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	rec := t.getOrCreateLocked(authID)
+	if fingerprint != "" {
+		if rec.keyFingerprint == "" {
+			rec.keyFingerprint = fingerprint
+		} else if rec.keyFingerprint != fingerprint {
+			// Stale caller holding an older credential after rotation: do not
+			// clear the replacement wallet; return matched=false so writes are fenced.
+			return t.cfg, WriteFence{
+				Epoch:       t.epoch,
+				CredVersion: 0,
+				StartedAt:   now,
+			}, false
+		}
+	}
+	return t.cfg, WriteFence{
+		Epoch:       t.epoch,
+		CredVersion: rec.credVersion,
+		StartedAt:   now,
+	}, true
+}
+
 // AdoptKeyWithFence validates that a delayed host.auth.get read has not been
 // superseded by a newer epoch, credential version, or watermark before adopting
-// its fingerprint for reconciliation.
+// its fingerprint during reconciliation.
 func (t *Tracker) AdoptKeyWithFence(authID, fingerprint string, preFence WriteFence, now time.Time) (Config, WriteFence, bool) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
@@ -310,8 +337,8 @@ func (t *Tracker) RecordAccount(authID, label, keyPrefix, fingerprint string, sn
 	return t.effectiveStateLocked(rec, now), true
 }
 
-// RecordAPIError mutates account state ONLY for exact documented status+code pairs
-// and advances the unified watermark when state changes.
+// RecordAPIError mutates account state ONLY for exact unnormalized wire status+code
+// pairs and advances the unified watermark when state changes.
 func (t *Tracker) RecordAPIError(authID, fingerprint string, apiErr *APIError, fence WriteFence, now time.Time) {
 	if apiErr == nil {
 		return
@@ -342,7 +369,7 @@ func (t *Tracker) RecordAPIError(authID, fingerprint string, apiErr *APIError, f
 
 	st := &rec.state
 	switch {
-	case apiErr.HTTPStatus == 402 && apiErr.Code == "INSUFFICIENT_FUNDS":
+	case apiErr.HTTPStatus == 402 && apiErr.WireCode == "INSUFFICIENT_FUNDS":
 		rec.watermark = startedAt
 		st.LastError = apiErr.PublicMessage()
 		held, bal, inFlight, est := ClassifyInsufficientFunds(apiErr.Details)
@@ -372,7 +399,7 @@ func (t *Tracker) RecordAPIError(authID, fingerprint string, apiErr *APIError, f
 			st.CooldownUntil = now.Add(t.cfg.ExhaustedCooldown())
 		}
 
-	case apiErr.HTTPStatus == 429 && apiErr.Code == "TOO_MANY_REQUESTS":
+	case apiErr.HTTPStatus == 429 && apiErr.WireCode == "TOO_MANY_REQUESTS":
 		rec.watermark = startedAt
 		st.LastError = apiErr.PublicMessage()
 		if apiErr.Details != nil {
@@ -391,13 +418,13 @@ func (t *Tracker) RecordAPIError(authID, fingerprint string, apiErr *APIError, f
 		}
 		st.CooldownUntil = rec.serverCooldownUntil
 
-	case apiErr.HTTPStatus == 401 && apiErr.Code == "UNAUTHORIZED":
+	case apiErr.HTTPStatus == 401 && apiErr.WireCode == "UNAUTHORIZED":
 		rec.watermark = startedAt
 		st.LastError = apiErr.PublicMessage()
 		st.State = StateUnauthorized
 		st.CooldownUntil = now.Add(t.cfg.ExhaustedCooldown())
 
-	case apiErr.HTTPStatus == 403 && apiErr.Code == "PLATFORM_ACCESS_DISABLED":
+	case apiErr.HTTPStatus == 403 && apiErr.WireCode == "PLATFORM_ACCESS_DISABLED":
 		rec.watermark = startedAt
 		st.LastError = apiErr.PublicMessage()
 		st.Enabled = false
@@ -406,8 +433,6 @@ func (t *Tracker) RecordAPIError(authID, fingerprint string, apiErr *APIError, f
 	}
 }
 
-// TryReserve atomically verifies capacity and reserves one execution slot bound
-// to (fence.Epoch, fence.CredVersion).
 func (t *Tracker) TryReserve(authID, resID string, fence WriteFence, now time.Time) bool {
 	t.mu.Lock()
 	defer t.mu.Unlock()
@@ -416,7 +441,7 @@ func (t *Tracker) TryReserve(authID, resID string, fence WriteFence, now time.Ti
 		return false
 	}
 	rec := t.getOrCreateLocked(authID)
-	if fence.CredVersion != 0 && fence.CredVersion != rec.credVersion {
+	if fence.CredVersion == 0 || fence.CredVersion != rec.credVersion {
 		return false
 	}
 	if rec.state.State == StateUnknown || t.isExpiredCooldownLocked(rec, now) {
@@ -460,9 +485,10 @@ func (t *Tracker) MarkReservationAccepted(authID, resID string, fence WriteFence
 	}
 }
 
-// ReleaseReservation releases a local slot. If a billable job was accepted for
-// the current credential version, it debits DesignsLeft and advances watermark
-// to finishedAt so delayed pre-completion snapshots cannot reopen the last slot.
+// ReleaseReservation releases a local slot. For an accepted job on the current
+// credential version, it always advances rec.watermark to finishedAt (even if
+// StateUnknown) and debits local estimates ONLY if no post-acceptance snapshot
+// already reflected the job's credit hold (preventing double-debiting).
 func (t *Tracker) ReleaseReservation(authID, resID string, fence WriteFence, finishedAt time.Time) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
@@ -476,55 +502,35 @@ func (t *Tracker) ReleaseReservation(authID, resID string, fence WriteFence, fin
 	}
 	delete(rec.reservations, resID)
 
-	// Never debit a rotated replacement wallet or different upstream epoch.
 	if entry.epoch != t.epoch || entry.credVersion != rec.credVersion {
 		return
 	}
 	if fence.Epoch != 0 && fence.Epoch != t.epoch {
 		return
 	}
-	if !entry.acceptedAt.IsZero() && rec.state.State != StateUnknown && !rec.state.BillingExempt &&
-		(rec.state.LastCheckedAt.IsZero() || !rec.state.LastCheckedAt.After(finishedAt)) {
-		cost := rec.state.EstimatedPerDesignUSD
-		if cost <= 0 {
-			cost = 0.60
-		}
-		if rec.state.DesignsLeft > 0 {
-			rec.state.DesignsLeft--
-		}
-		rec.state.AvailableUSD = roundCents(math.Max(0, rec.state.AvailableUSD-cost))
-		rec.state.BalanceUSD = roundCents(math.Max(0, rec.state.BalanceUSD-cost))
+	if !entry.acceptedAt.IsZero() {
 		if finishedAt.After(rec.watermark) {
 			rec.watermark = finishedAt
 		}
-		if rec.state.DesignsLeft <= 0 {
-			rec.state.State = StateExhausted
-			rec.state.CooldownUntil = finishedAt.Add(t.cfg.ExhaustedCooldown())
-		}
-	}
-}
-
-// HasAnyOtherEligible reports whether any tracked account other than excludeAuthID
-// is currently eligible (available, unknown, or cooldown-expired).
-func (t *Tracker) HasAnyOtherEligible(excludeAuthID string, now time.Time) bool {
-	t.mu.RLock()
-	defer t.mu.RUnlock()
-	for id, rec := range t.accounts {
-		if id == excludeAuthID {
-			continue
-		}
-		if rec.state.State == StateUnknown || t.isExpiredCooldownLocked(rec, now) {
-			if t.activeReservationsForVersionLocked(rec) == 0 {
-				return true
+		// Only debit if the last snapshot was taken BEFORE acceptance (so the server
+		// hadn't already deducted/held the job's cost in that snapshot).
+		if rec.state.State != StateUnknown && !rec.state.BillingExempt &&
+			(rec.state.LastCheckedAt.IsZero() || rec.state.LastCheckedAt.Before(entry.acceptedAt)) {
+			cost := rec.state.EstimatedPerDesignUSD
+			if cost <= 0 {
+				cost = 0.60
 			}
-			continue
-		}
-		eff := t.effectiveStateLocked(rec, now)
-		if eff.State == StateAvailable {
-			return true
+			if rec.state.DesignsLeft > 0 {
+				rec.state.DesignsLeft--
+			}
+			rec.state.AvailableUSD = roundCents(math.Max(0, rec.state.AvailableUSD-cost))
+			rec.state.BalanceUSD = roundCents(math.Max(0, rec.state.BalanceUSD-cost))
+			if rec.state.DesignsLeft <= 0 {
+				rec.state.State = StateExhausted
+				rec.state.CooldownUntil = finishedAt.Add(t.cfg.ExhaustedCooldown())
+			}
 		}
 	}
-	return false
 }
 
 func (t *Tracker) MarkUnknown(authID string, fence WriteFence) {
@@ -575,21 +581,25 @@ func (t *Tracker) Get(authID string, now time.Time) (AccountState, bool) {
 	return t.effectiveStateLocked(rec, now), true
 }
 
-func (t *Tracker) Prune(knownIDs map[string]struct{}, expectedInventoryVersion uint64) {
+// Prune removes deleted accounts without bumping the global epoch (preserving
+// in-flight reservations on all surviving wallets) and rejects stale inventory
+// listings when a newer listing or account save has occurred.
+func (t *Tracker) Prune(knownIDs map[string]struct{}, expectedInventoryVersion, expectedListSeq uint64) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	if t.savesInFlight > 0 || (expectedInventoryVersion != 0 && expectedInventoryVersion != t.inventoryVersion) {
+	if t.savesInFlight > 0 {
 		return
 	}
-	changed := false
+	if expectedInventoryVersion != 0 && expectedInventoryVersion != t.inventoryVersion {
+		return
+	}
+	if expectedListSeq != 0 && expectedListSeq != t.lastListSeq {
+		return
+	}
 	for id := range t.accounts {
 		if _, ok := knownIDs[id]; !ok {
 			delete(t.accounts, id)
-			changed = true
 		}
-	}
-	if changed {
-		t.epoch++
 	}
 }
 

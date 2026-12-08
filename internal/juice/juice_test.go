@@ -15,7 +15,7 @@ import (
 func TestParseConfigStrictStoreAndPriority(t *testing.T) {
 	// Stock CPA v8.1.2 injects enabled + priority + optional store metadata block.
 	cpaInjected := []byte("enabled: true\npriority: 10\nstore:\n  source: custom\nbase_url: https://api.tryjuice.ai\n")
-	cfg, err := ParseConfig(cpaInjected)
+	cfg, err := ParseScopedConfig(cpaInjected)
 	if err != nil {
 		t.Fatalf("expected CPA-injected priority+store fields to be accepted, got: %v", err)
 	}
@@ -23,24 +23,30 @@ func TestParseConfigStrictStoreAndPriority(t *testing.T) {
 		t.Fatalf("unexpected parsed config: %+v", cfg)
 	}
 
-	// Scoped block with proxy-url + unknown field MUST be rejected (not treated as full CPA config).
-	if _, err := ParseConfig([]byte("proxy-url: direct\nbogus_field: 123\n")); err == nil {
-		t.Fatal("expected scoped block with proxy-url and unknown field to be rejected")
+	// Full CPA config is accepted only by ParseFullConfig, NOT ParseScopedConfig.
+	fullYAML := []byte("proxy-url: http://127.0.0.1:8080\nplugins:\n  configs:\n    cpa-juice:\n      enabled: true\n      base_url: https://api.tryjuice.ai\n")
+	fullCfg, err := ParseFullConfig(fullYAML)
+	if err != nil || fullCfg.GlobalProxyURL != "http://127.0.0.1:8080" {
+		t.Fatalf("expected ParseFullConfig to accept full CPA config, got cfg=%+v err=%v", fullCfg, err)
 	}
 
-	badCases := []struct {
+	badScoped := []struct {
 		name string
 		yaml string
 	}{
 		{"non-loopback http", "base_url: http://api.tryjuice.ai\n"},
+		{"base_url with query", "base_url: https://api.tryjuice.ai?x=1\n"},
+		{"base_url with fragment", "base_url: https://api.tryjuice.ai#frag\n"},
 		{"unknown field typo", "base_urll: https://api.tryjuice.ai\n"},
+		{"stray plugins block in scoped", "plugins: {}\n"},
+		{"proxy-url with unknown field", "proxy-url: direct\nbogus_field: 123\n"},
 		{"scalar plugins.configs", "plugins:\n  configs: invalid\n"},
 		{"null plugin section", "plugins:\n  configs:\n    cpa-juice: null\n"},
 		{"trailing document", "base_url: https://api.tryjuice.ai\n---\nextra: 1\n"},
 		{"invalid routing_strategy", "routing_strategy: bogus\n"},
 	}
-	for _, tc := range badCases {
-		if _, err := ParseConfig([]byte(tc.yaml)); err == nil {
+	for _, tc := range badScoped {
+		if _, err := ParseScopedConfig([]byte(tc.yaml)); err == nil {
 			t.Errorf("case %q: expected error, got nil", tc.name)
 		}
 	}
@@ -62,12 +68,12 @@ func TestTrackerWatermarkRotationReservationAndBalanceRouting(t *testing.T) {
 	maxJobs := 12
 
 	// Balance-based routing: equal design counts (2 designs), unequal USD ($1.20 vs $1.75).
-	_, fLow := tr.BeginObservation("low", "fp-low", now)
+	_, fLow, _ := tr.BeginObservation("low", "fp-low", now)
 	tr.RecordAccount("low", "low", "ms_live_low...", "fp-low", AccountSnapshot{
 		Enabled: true, ActiveJobs: 0, Limits: AccountLimits{MaxActiveJobs: &maxJobs},
 		Credits: AccountCredits{AvailableUSD: 1.20, BalanceUSD: 1.20, EstimatedPerDesignUSD: 0.60, DesignsLeft: 2},
 	}, fLow, now)
-	_, fMid := tr.BeginObservation("mid", "fp-mid", now)
+	_, fMid, _ := tr.BeginObservation("mid", "fp-mid", now)
 	tr.RecordAccount("mid", "mid", "ms_live_mid...", "fp-mid", AccountSnapshot{
 		Enabled: true, ActiveJobs: 0, Limits: AccountLimits{MaxActiveJobs: &maxJobs},
 		Credits: AccountCredits{AvailableUSD: 1.75, BalanceUSD: 1.75, EstimatedPerDesignUSD: 0.60, DesignsLeft: 2},
@@ -84,9 +90,9 @@ func TestTrackerWatermarkRotationReservationAndBalanceRouting(t *testing.T) {
 	}
 
 	// Unified watermark: newer 401 UNAUTHORIZED must NOT be overwritten by older successful snapshot.
-	_, olderFence := tr.BeginObservation("w", "fp-w", now)
-	_, newerFence := tr.BeginObservation("w", "fp-w", now.Add(5*time.Second))
-	tr.RecordAPIError("w", "fp-w", &APIError{HTTPStatus: 401, Code: "UNAUTHORIZED", Message: "revoked"}, newerFence, now.Add(5*time.Second))
+	_, olderFence, _ := tr.BeginObservation("w", "fp-w", now)
+	_, newerFence, _ := tr.BeginObservation("w", "fp-w", now.Add(5*time.Second))
+	tr.RecordAPIError("w", "fp-w", &APIError{HTTPStatus: 401, Code: "UNAUTHORIZED", WireCode: "UNAUTHORIZED", Message: "revoked"}, newerFence, now.Add(5*time.Second))
 	_, accepted := tr.RecordAccount("w", "w", "ms_live_w...", "fp-w", AccountSnapshot{
 		Enabled: true, ActiveJobs: 0, Limits: AccountLimits{MaxActiveJobs: &maxJobs},
 		Credits: AccountCredits{AvailableUSD: 3.0, BalanceUSD: 3.0, EstimatedPerDesignUSD: 0.6, DesignsLeft: 5},
@@ -100,7 +106,7 @@ func TestTrackerWatermarkRotationReservationAndBalanceRouting(t *testing.T) {
 	}
 
 	// Reservation bound to old credVersion must NOT debit replacement wallet after rotation.
-	_, fOld := tr.BeginObservation("rot", "fp-old", now)
+	_, fOld, _ := tr.BeginObservation("rot", "fp-old", now)
 	tr.RecordAccount("rot", "rot", "ms_live_old...", "fp-old", AccountSnapshot{
 		Enabled: true, ActiveJobs: 0, Limits: AccountLimits{MaxActiveJobs: &maxJobs},
 		Credits: AccountCredits{AvailableUSD: 0.6, BalanceUSD: 0.6, EstimatedPerDesignUSD: 0.6, DesignsLeft: 1},
@@ -109,12 +115,17 @@ func TestTrackerWatermarkRotationReservationAndBalanceRouting(t *testing.T) {
 		t.Fatal("expected TryReserve on old key to succeed")
 	}
 	tr.MarkReservationAccepted("rot", "res-old", fOld, now.Add(time.Second))
-	// Rotate key in place and fund replacement wallet with 1 design.
-	_, fNew := tr.BeginObservation("rot", "fp-new", now.Add(2*time.Second))
+	// Rotate key authoritatively and fund replacement wallet with 1 design.
+	_, fNew := tr.RecordAuthoritativeKey("rot", "fp-new", now.Add(2*time.Second))
 	tr.RecordAccount("rot", "rot", "ms_live_new...", "fp-new", AccountSnapshot{
 		Enabled: true, ActiveJobs: 0, Limits: AccountLimits{MaxActiveJobs: &maxJobs},
 		Credits: AccountCredits{AvailableUSD: 0.6, BalanceUSD: 0.6, EstimatedPerDesignUSD: 0.6, DesignsLeft: 1},
 	}, fNew, now.Add(2*time.Second))
+	// Delayed caller with old fingerprint must NOT undo rotation!
+	_, _, matched := tr.BeginObservation("rot", "fp-old", now.Add(2500*time.Millisecond))
+	if matched {
+		t.Fatal("expected delayed old-key BeginObservation to return matched=false")
+	}
 	// Old stream finishes and releases reservation -> replacement wallet must stay at 1 design!
 	tr.ReleaseReservation("rot", "res-old", fOld, now.Add(3*time.Second))
 	stRot, _ := tr.Get("rot", now.Add(3*time.Second))
@@ -122,11 +133,46 @@ func TestTrackerWatermarkRotationReservationAndBalanceRouting(t *testing.T) {
 		t.Fatalf("old stream debited rotated replacement wallet: %+v", stRot)
 	}
 
-	// Unverified plain-text 402 (empty code) must NOT mutate tracker state.
-	tr.RecordAPIError("rot", "fp-new", &APIError{HTTPStatus: 402, Code: "", Message: "plain"}, fNew, now.Add(4*time.Second))
+	// Unverified plain-text 402 (empty WireCode) must NOT mutate tracker state.
+	tr.RecordAPIError("rot", "fp-new", &APIError{HTTPStatus: 402, Code: "INSUFFICIENT_FUNDS", WireCode: "", Message: "plain"}, fNew, now.Add(4*time.Second))
 	stRot, _ = tr.Get("rot", now.Add(4*time.Second))
 	if stRot.State != StateAvailable {
-		t.Fatalf("unverified 402 with empty code mutated tracker state: %+v", stRot)
+		t.Fatalf("unverified 402 with empty WireCode mutated tracker state: %+v", stRot)
+	}
+
+	// Prune must NOT invalidate reservations on surviving wallets; stale listSeq must NOT prune.
+	if !tr.TryReserve("mid", "res-survive", fMid, now.Add(4*time.Second)) {
+		t.Fatal("expected TryReserve on mid to succeed")
+	}
+	tr.MarkReservationAccepted("mid", "res-survive", fMid, now.Add(5*time.Second))
+	inv1, seq1, _ := tr.BeginInventorySnapshot()
+	inv2, seq2, _ := tr.BeginInventorySnapshot()
+	// Stale seq1 must be ignored.
+	tr.Prune(map[string]struct{}{"mid": {}}, inv1, seq1)
+	if _, ok := tr.Get("low", now.Add(5*time.Second)); !ok {
+		t.Fatal("stale listSeq pruned low account")
+	}
+	// Current seq2 prunes "low" without invalidating "mid"'s reservation.
+	tr.Prune(map[string]struct{}{"mid": {}}, inv2, seq2)
+	if _, ok := tr.Get("low", now.Add(5*time.Second)); ok {
+		t.Fatal("expected low to be pruned")
+	}
+	stMid, ok := tr.Get("mid", now.Add(5*time.Second))
+	if !ok || stMid.LocalReservations != 1 {
+		t.Fatalf("expected mid reservation to survive Prune, got ok=%v st=%+v", ok, stMid)
+	}
+
+	// No double-debit: if a post-acceptance snapshot already reflected the credit hold,
+	// ReleaseReservation must NOT debit DesignsLeft a second time.
+	_, fPost, _ := tr.BeginObservation("mid", "fp-mid", now.Add(6*time.Second))
+	tr.RecordAccount("mid", "mid", "ms_live_mid...", "fp-mid", AccountSnapshot{
+		Enabled: true, ActiveJobs: 1, Limits: AccountLimits{MaxActiveJobs: &maxJobs},
+		Credits: AccountCredits{AvailableUSD: 1.15, BalanceUSD: 1.75, HeldUSD: 0.60, InFlightDesigns: 1, EstimatedPerDesignUSD: 0.60, DesignsLeft: 1},
+	}, fPost, now.Add(6*time.Second))
+	tr.ReleaseReservation("mid", "res-survive", fMid, now.Add(7*time.Second))
+	stMid, _ = tr.Get("mid", now.Add(7*time.Second))
+	if stMid.DesignsLeft != 1 {
+		t.Fatalf("expected no double-debit after post-acceptance snapshot, got DesignsLeft=%d", stMid.DesignsLeft)
 	}
 }
 
@@ -135,6 +181,9 @@ func TestParseChatRequestRolesToolCallsAndImageURL(t *testing.T) {
 		`{"model":"juice-1","messages":[{"role":"tool","content":"hi"}]}`,
 		`{"model":"juice-1","messages":[{"role":"unknown_role","content":"hi"}]}`,
 		`{"model":"juice-1","messages":[{"role":"assistant","content":"hi","tool_calls":[{"id":"1"}]}]}`,
+		`{"model":"juice-1","messages":[{"role":"assistant","content":"hi","tool_calls":[]}]}`,
+		`{"model":"juice-1","messages":[{"role":"assistant","content":"hi","function_call":{}}]}`,
+		`{"model":"juice-1","messages":[{"role":"user","content":"hi","tool_call_id":""}]}`,
 		`{"model":"juice-1","messages":[{"role":"user","content":[{"type":"text","text":"hi"},{"type":"image_url","image_url":{"url":"https://"}}]}]}`,
 		`{"model":"juice-1","response_format":{},"messages":[{"role":"user","content":"hi"}]}`,
 	}

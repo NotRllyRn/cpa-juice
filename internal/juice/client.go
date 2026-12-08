@@ -50,12 +50,10 @@ var (
 		"TOO_MANY_REQUESTS":         {},
 		"INTERNAL_ERROR":            {},
 		"PLATFORM_UNAVAILABLE":      {},
-		// Documented Juice job failure codes (https://tryjuice.ai/platform/docs/generations.md#job-errors)
 		"CONTENT_FILTERED":          {},
 		"EMPTY_OUTPUT":              {},
 		"TIMEOUT":                   {},
 		"INTERRUPTED":               {},
-		// Plugin internal status codes
 		"GENERATION_FAILED":         {},
 		"GENERATION_CANCELED":       {},
 		"GENERATION_DELETED":        {},
@@ -84,12 +82,10 @@ func NewClient(baseURL string, httpClient *http.Client) *Client {
 		}
 	}
 	c := *httpClient
-	if c.CheckRedirect == nil {
-		// Refuse all redirects (Juice API endpoints do not redirect; blocking prevents
-		// both cross-origin leakage and POST->GET method rewrites on create).
-		c.CheckRedirect = func(req *http.Request, via []*http.Request) error {
-			return errors.New("redirects are not allowed for Juice API requests")
-		}
+	// Unconditionally enforce redirect refusal so caller-supplied http.Clients
+	// cannot override the no-redirect security contract.
+	c.CheckRedirect = func(req *http.Request, via []*http.Request) error {
+		return errors.New("redirects are not allowed for Juice API requests")
 	}
 	return &Client{
 		baseURL:    base,
@@ -255,7 +251,8 @@ type ErrorDetails struct {
 
 type APIError struct {
 	HTTPStatus        int
-	Code              string
+	WireCode          string // exact unnormalized wire error code for routing classification
+	Code              string // display-sanitized error code
 	Message           string
 	RequestID         string
 	RetryAfterSeconds int
@@ -271,6 +268,9 @@ func (e *APIError) PublicMessage() string {
 		return ""
 	}
 	code := sanitizeErrorCode(e.Code)
+	if code == "" && e.WireCode != "" {
+		code = sanitizeErrorCode(e.WireCode)
+	}
 	msg := SanitizeMessage(e.Message)
 	if msg == "" {
 		msg = http.StatusText(e.HTTPStatus)
@@ -508,9 +508,6 @@ func (c *Client) GetModels(ctx context.Context, apiKey string) ([]ModelEntry, er
 	return out.Data, nil
 }
 
-// CreateGeneration creates a Juice generation with bounded same-account idempotent
-// retries. Once the first POST is dispatched, cancellation/timeout/5xx/transport
-// outcomes are permanently marked ambiguous so CPA never replays on another key.
 func (c *Client) CreateGeneration(ctx context.Context, apiKey string, reqBody CreateGenerationRequest, idempotencyKey string) (Generation, error) {
 	if ctx.Err() != nil {
 		return Generation{}, ctx.Err()
@@ -525,6 +522,7 @@ func (c *Client) CreateGeneration(ctx context.Context, apiKey string, reqBody Cr
 	if len(encoded) > maxJuiceRequestBytes {
 		return Generation{}, &APIError{
 			HTTPStatus: http.StatusRequestEntityTooLarge,
+			WireCode:   "PAYLOAD_TOO_LARGE",
 			Code:       "PAYLOAD_TOO_LARGE",
 			Message:    "serialized Juice request exceeds 32 MiB limit",
 		}
@@ -577,7 +575,6 @@ func (c *Client) CreateGeneration(ctx context.Context, apiKey string, reqBody Cr
 		}
 
 		lastErr = err
-		// Any cancellation/timeout after dispatch may have already been accepted by Juice.
 		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) || ctx.Err() != nil {
 			return Generation{}, &AmbiguousCreateError{Cause: err}
 		}
@@ -665,7 +662,6 @@ func (c *Client) GetGenerationHTML(ctx context.Context, apiKey, id string) (stri
 			continue
 		}
 		if resp.StatusCode >= 200 && resp.StatusCode < 300 {
-			// Require explicit text/html Content-Type BEFORE reading body.
 			mediaType, _, parseErr := mime.ParseMediaType(strings.TrimSpace(resp.Header.Get("Content-Type")))
 			if parseErr != nil || !strings.EqualFold(mediaType, "text/html") {
 				resp.Body.Close()
@@ -730,9 +726,6 @@ func (c *Client) CancelBestEffort(apiKey, id string) {
 	_ = c.CancelGeneration(cancelCtx, apiKey, id)
 }
 
-// WaitForGeneration polls until completed, failed, canceled, or deleted within the
-// shared deadline (ctx deadline or maxWait). Per-attempt HTTP timeouts are retried
-// as transient poll errors as long as the parent ctx / overall deadline remains.
 func (c *Client) WaitForGeneration(
 	ctx context.Context,
 	apiKey string,
@@ -822,8 +815,6 @@ func (c *Client) WaitForGeneration(
 			}
 		}
 
-		// Bound each poll attempt so a single stalled HTTP poll retries within
-		// the overall generation deadline instead of canceling the job prematurely.
 		attemptCtx, attemptCancel := context.WithTimeout(ctx, pollAttemptTimeout)
 		next, err := c.GetGeneration(attemptCtx, apiKey, current.ID)
 		attemptCancel()
@@ -832,7 +823,11 @@ func (c *Client) WaitForGeneration(
 				c.CancelBestEffort(apiKey, current.ID)
 				return current, ctx.Err()
 			}
-			if (errors.Is(err, context.DeadlineExceeded) || isRetryablePollError(err)) && consecutiveTransient < maxPollTransientError {
+			// Retry per-attempt poll timeouts until the shared overall deadline expires.
+			if errors.Is(err, context.DeadlineExceeded) {
+				continue
+			}
+			if isRetryablePollError(err) && consecutiveTransient < maxPollTransientError {
 				consecutiveTransient++
 				continue
 			}
@@ -934,6 +929,8 @@ func parseAPIError(status int, headers http.Header, raw []byte, apiKey string) *
 	}
 	var env apiErrorEnvelope
 	if json.Unmarshal(raw, &env) == nil && (env.Error.Code != "" || env.Error.Message != "") {
+		// Keep exact unnormalized wire code for routing checks; sanitize separately for display.
+		apiErr.WireCode = env.Error.Code
 		apiErr.Code = sanitizeErrorCode(env.Error.Code)
 		apiErr.Message = redactToken(env.Error.Message, apiKey)
 		if rid := sanitizeRequestID(env.Error.RequestID); rid != "" {

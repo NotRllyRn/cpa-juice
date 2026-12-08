@@ -40,7 +40,7 @@ type Config struct {
 	QuotaCacheSeconds        int    `yaml:"quota_cache_seconds"`
 	ExhaustedCooldownSeconds int    `yaml:"exhausted_cooldown_seconds"`
 	HeldCooldownSeconds      int    `yaml:"held_cooldown_seconds"`
-	// GlobalProxyURL is inherited from CPA's top-level proxy-url setting when present.
+	// GlobalProxyURL is inherited from CPA's top-level proxy-url setting when parsed via ParseFullConfig.
 	GlobalProxyURL string `yaml:"-"`
 }
 
@@ -78,53 +78,76 @@ func (c Config) HeldCooldown() time.Duration {
 	return time.Duration(c.HeldCooldownSeconds) * time.Second
 }
 
-// ParseConfig strictly parses either a plugin-scoped YAML block (including
-// CPA-owned `enabled`, `priority`, and `store` fields) or a full CPA root YAML
-// containing `plugins.configs.cpa-juice` / `plugins.configs.juice`.
-func ParseConfig(raw []byte) (Config, error) {
+// ParseScopedConfig strictly parses the plugin-scoped YAML block sent by CPA
+// during plugin.register / plugin.reconfigure. Unknown keys (including a stray
+// `plugins:` key) and trailing YAML documents are rejected.
+func ParseScopedConfig(raw []byte) (Config, error) {
 	cfg := DefaultConfig()
 	if len(strings.TrimSpace(string(raw))) == 0 {
 		return cfg, nil
 	}
-
-	dec := yaml.NewDecoder(bytes.NewReader(raw))
-	var root yaml.Node
-	if err := dec.Decode(&root); err != nil {
-		return Config{}, fmt.Errorf("%w: %v", ErrInvalidConfig, err)
-	}
-	var extra yaml.Node
-	if err := dec.Decode(&extra); err != io.EOF {
-		return Config{}, fmt.Errorf("%w: unexpected trailing YAML document", ErrInvalidConfig)
-	}
-
-	if root.Kind != yaml.DocumentNode || len(root.Content) == 0 {
-		return cfg, nil
-	}
-	top := root.Content[0]
-	if top.Kind == yaml.ScalarNode && top.Tag == "!!null" {
-		return cfg, nil
-	}
-	if top.Kind != yaml.MappingNode {
-		return Config{}, fmt.Errorf("%w: root config must be a YAML mapping", ErrInvalidConfig)
-	}
-
-	sectionNode, isFullCPA, err := extractPluginNode(top)
+	top, err := decodeSingleMapping(raw)
 	if err != nil {
 		return Config{}, err
 	}
-	if isFullCPA {
-		if proxyNode, ok := mappingLookup(top, "proxy-url"); ok && proxyNode.Kind == yaml.ScalarNode && proxyNode.Tag != "!!null" {
-			p := strings.TrimSpace(proxyNode.Value)
-			if p != "" {
-				if _, err := ValidateProxyURL(p); err == nil {
-					cfg.GlobalProxyURL = p
-				}
+	if top != nil {
+		if err := decodeStrictConfigNode(top, &cfg); err != nil {
+			return Config{}, err
+		}
+	}
+	if err := cfg.Validate(); err != nil {
+		return Config{}, err
+	}
+	return cfg, nil
+}
+
+// ParseFullConfig parses a full CPA root config.yaml document, extracting
+// plugins.configs.cpa-juice (or juice) and top-level proxy-url.
+func ParseFullConfig(raw []byte) (Config, error) {
+	cfg := DefaultConfig()
+	if len(strings.TrimSpace(string(raw))) == 0 {
+		return cfg, nil
+	}
+	top, err := decodeSingleMapping(raw)
+	if err != nil {
+		return Config{}, err
+	}
+	if top == nil {
+		return cfg, nil
+	}
+
+	if proxyNode, ok := mappingLookup(top, "proxy-url"); ok && proxyNode.Kind == yaml.ScalarNode && proxyNode.Tag != "!!null" {
+		p := strings.TrimSpace(proxyNode.Value)
+		if p != "" {
+			if _, err := ValidateProxyURL(p); err == nil {
+				cfg.GlobalProxyURL = p
 			}
 		}
 	}
-	if sectionNode != nil {
-		if err := decodeStrictConfigNode(sectionNode, &cfg); err != nil {
-			return Config{}, err
+
+	if pluginsNode, ok := mappingLookup(top, "plugins"); ok {
+		if pluginsNode.Kind == yaml.ScalarNode && pluginsNode.Tag == "!!null" {
+			return cfg, nil
+		}
+		if pluginsNode.Kind != yaml.MappingNode {
+			return Config{}, fmt.Errorf("%w: plugins must be a YAML mapping", ErrInvalidConfig)
+		}
+		configsNode, hasConfigs := mappingLookup(pluginsNode, "configs")
+		if hasConfigs && !(configsNode.Kind == yaml.ScalarNode && configsNode.Tag == "!!null") {
+			if configsNode.Kind != yaml.MappingNode {
+				return Config{}, fmt.Errorf("%w: plugins.configs must be a YAML mapping", ErrInvalidConfig)
+			}
+			for _, key := range []string{"cpa-juice", "juice"} {
+				if valNode, ok := mappingLookup(configsNode, key); ok {
+					if valNode.Kind != yaml.MappingNode {
+						return Config{}, fmt.Errorf("%w: plugins.configs.%s must be a YAML mapping", ErrInvalidConfig, key)
+					}
+					if err := decodeStrictConfigNode(valNode, &cfg); err != nil {
+						return Config{}, err
+					}
+					break
+				}
+			}
 		}
 	}
 
@@ -134,39 +157,27 @@ func ParseConfig(raw []byte) (Config, error) {
 	return cfg, nil
 }
 
-func extractPluginNode(top *yaml.Node) (*yaml.Node, bool, error) {
-	if pluginsNode, ok := mappingLookup(top, "plugins"); ok {
-		if pluginsNode.Kind == yaml.ScalarNode && pluginsNode.Tag == "!!null" {
-			return nil, true, nil
-		}
-		if pluginsNode.Kind != yaml.MappingNode {
-			return nil, true, fmt.Errorf("%w: plugins must be a YAML mapping", ErrInvalidConfig)
-		}
-		configsNode, hasConfigs := mappingLookup(pluginsNode, "configs")
-		if !hasConfigs || (configsNode.Kind == yaml.ScalarNode && configsNode.Tag == "!!null") {
-			return nil, true, nil
-		}
-		if configsNode.Kind != yaml.MappingNode {
-			return nil, true, fmt.Errorf("%w: plugins.configs must be a YAML mapping", ErrInvalidConfig)
-		}
-		for _, key := range []string{"cpa-juice", "juice"} {
-			if valNode, ok := mappingLookup(configsNode, key); ok {
-				if valNode.Kind != yaml.MappingNode {
-					return nil, true, fmt.Errorf("%w: plugins.configs.%s must be a YAML mapping", ErrInvalidConfig, key)
-				}
-				return valNode, true, nil
-			}
-		}
-		return nil, true, nil
+func decodeSingleMapping(raw []byte) (*yaml.Node, error) {
+	dec := yaml.NewDecoder(bytes.NewReader(raw))
+	var root yaml.Node
+	if err := dec.Decode(&root); err != nil {
+		return nil, fmt.Errorf("%w: %v", ErrInvalidConfig, err)
 	}
-
-	// Only treat as full CPA root config when unambiguous CPA root keys are present.
-	for _, cpaKey := range []string{"remote-management", "auth-dir", "api-keys"} {
-		if _, ok := mappingLookup(top, cpaKey); ok {
-			return nil, true, nil
-		}
+	var extra yaml.Node
+	if err := dec.Decode(&extra); err != io.EOF {
+		return nil, fmt.Errorf("%w: unexpected trailing YAML document", ErrInvalidConfig)
 	}
-	return top, false, nil
+	if root.Kind != yaml.DocumentNode || len(root.Content) == 0 {
+		return nil, nil
+	}
+	top := root.Content[0]
+	if top.Kind == yaml.ScalarNode && top.Tag == "!!null" {
+		return nil, nil
+	}
+	if top.Kind != yaml.MappingNode {
+		return nil, fmt.Errorf("%w: config must be a YAML mapping", ErrInvalidConfig)
+	}
+	return top, nil
 }
 
 func decodeStrictConfigNode(node *yaml.Node, cfg *Config) error {
@@ -198,6 +209,9 @@ func (c *Config) Validate() error {
 	c.BaseURL = strings.TrimRight(strings.TrimSpace(c.BaseURL), "/")
 	if c.BaseURL == "" {
 		c.BaseURL = DefaultBaseURL
+	}
+	if strings.ContainsAny(c.BaseURL, "?#") {
+		return fmt.Errorf("%w: base_url must not contain query or fragment delimiters", ErrInvalidConfig)
 	}
 	u, err := url.Parse(c.BaseURL)
 	if err != nil || u.Host == "" || u.RawQuery != "" || u.Fragment != "" || u.User != nil {

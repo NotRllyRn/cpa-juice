@@ -121,7 +121,7 @@ func (a *application) configure(raw []byte, reconfigure bool) {
 	}
 	var cfg juice.Config
 	if parseErr == nil {
-		cfg, parseErr = juice.ParseConfig(req.ConfigYAML)
+		cfg, parseErr = juice.ParseScopedConfig(req.ConfigYAML)
 	}
 
 	a.mu.Lock()
@@ -446,6 +446,9 @@ func (a *application) handleAuthParse(raw []byte) []byte {
 		label = juice.SanitizeKeyPrefix(stored.APIKey)
 	}
 	storageBytes, _ := json.Marshal(stored)
+	if req.FileName != "" {
+		a.tracker.RecordAuthoritativeKey(req.FileName, juice.KeyFingerprint(stored.APIKey), a.now())
+	}
 
 	return okEnvelope(pluginapi.AuthParseResponse{
 		Handled: true,
@@ -490,7 +493,6 @@ func (a *application) handleAuthRefresh(raw []byte) []byte {
 			HTTPStatus: http.StatusBadRequest,
 		})
 	}
-	a.recordHostSummary(req.Host)
 	if err := validateJuiceProvider(req.AuthProvider); err != nil {
 		return errorEnvelope(&pluginabi.Error{
 			Code:       pluginabi.ErrorCodeRequestScoped,
@@ -508,7 +510,7 @@ func (a *application) handleAuthRefresh(raw []byte) []byte {
 	}
 	fp := juice.KeyFingerprint(apiKey)
 	prefix := juice.SanitizeKeyPrefix(apiKey)
-	cfg, fence := a.tracker.BeginObservation(req.AuthID, fp, a.now())
+	cfg, fence, _ := a.tracker.BeginObservation(req.AuthID, fp, a.now())
 	_ = cfgGate
 
 	client, err := a.newClient(cfg, proxyURL, req.Host.ProxyURL)
@@ -563,7 +565,6 @@ func (a *application) handleModelsForAuth(raw []byte) []byte {
 	if err := json.Unmarshal(raw, &req); err != nil {
 		return okEnvelope(pluginapi.ModelResponse{Provider: juice.ProviderID, Models: staticJuiceModels()})
 	}
-	a.recordHostSummary(req.Host)
 	if err := validateJuiceProvider(req.AuthProvider); err != nil {
 		return okEnvelope(pluginapi.ModelResponse{Provider: req.AuthProvider})
 	}
@@ -576,11 +577,11 @@ func (a *application) handleModelsForAuth(raw []byte) []byte {
 	if apiKey, proxyURL, err := juice.ExtractAPIKey(req.StorageJSON); err == nil {
 		fp := juice.KeyFingerprint(apiKey)
 		prefix := juice.SanitizeKeyPrefix(apiKey)
-		cfg, fence := a.tracker.BeginObservation(req.AuthID, fp, a.now())
+		cfg, fence, matched := a.tracker.BeginObservation(req.AuthID, fp, a.now())
 		if client, err := a.newClient(cfg, proxyURL, req.Host.ProxyURL); err == nil {
 			ctx, cancel := context.WithTimeout(baseCtx, 10*time.Second)
 			defer cancel()
-			if a.tracker.ShouldRefresh(req.AuthID, a.now()) {
+			if matched && a.tracker.ShouldRefresh(req.AuthID, a.now()) {
 				if snap, err := client.GetAccount(ctx, apiKey); err == nil {
 					_, _ = a.tracker.RecordAccount(req.AuthID, snap.Auth.Name, prefix, fp, snap, fence, a.now())
 				} else {
@@ -721,12 +722,20 @@ func (a *application) handleExecutorExecute(raw []byte) []byte {
 	}
 	fp := juice.KeyFingerprint(apiKey)
 	prefix := juice.SanitizeKeyPrefix(apiKey)
-	cfg, fence := a.tracker.BeginObservation(req.AuthID, fp, a.now())
+	cfg, fence, matched := a.tracker.BeginObservation(req.AuthID, fp, a.now())
 	if !cfg.Enabled {
 		return errorEnvelope(&pluginabi.Error{
 			Code:       pluginabi.ErrorCodeRequestScoped,
 			Message:    "cpa-juice plugin is disabled",
 			HTTPStatus: http.StatusServiceUnavailable,
+		})
+	}
+	if !matched {
+		return errorEnvelope(&pluginabi.Error{
+			Code:              pluginabi.ErrorCodeTransientRateLimit,
+			Message:           "Juice credential was rotated; retry with current credential",
+			HTTPStatus:        http.StatusTooManyRequests,
+			RetryAfterSeconds: 1,
 		})
 	}
 
@@ -749,8 +758,12 @@ func (a *application) handleExecutorExecute(raw []byte) []byte {
 			RetryAfterSeconds: 2,
 		})
 	}
+	shouldRefresh := false
 	defer func() {
 		a.tracker.ReleaseReservation(req.AuthID, resID, fence, a.now())
+		if shouldRefresh {
+			a.refreshAccountAsync(cfg, fence, req.AuthID, apiKey, effectiveProxy, prefix, fp)
+		}
 	}()
 
 	deadline := a.now().Add(cfg.MaxWait())
@@ -777,21 +790,21 @@ func (a *application) handleExecutorExecute(raw []byte) []byte {
 
 	gen, err := client.CreateGeneration(ctx, apiKey, createReq, resID)
 	if err != nil {
+		var ambig *juice.AmbiguousCreateError
+		if errors.As(err, &ambig) {
+			a.tracker.MarkReservationAccepted(req.AuthID, resID, fence, a.now())
+			shouldRefresh = true
+			return errorEnvelope(juice.MapErrorToPluginError(err, cfg, false))
+		}
 		var apiErr *juice.APIError
 		if errors.As(err, &apiErr) {
 			a.tracker.RecordAPIError(req.AuthID, fp, apiErr, fence, a.now())
-			if apiErr.HTTPStatus == http.StatusPaymentRequired && apiErr.Code == "INSUFFICIENT_FUNDS" {
-				held, _, _, _ := juice.ClassifyInsufficientFunds(apiErr.Details)
-				if !held && !a.tracker.HasAnyOtherEligible(req.AuthID, a.now()) {
-					return errorEnvelope(juice.PoolExhaustedPluginError(""))
-				}
-			}
 		}
 		return errorEnvelope(juice.MapErrorToPluginError(err, cfg, false))
 	}
 
 	a.tracker.MarkReservationAccepted(req.AuthID, resID, fence, a.now())
-	defer a.refreshAccountAsync(cfg, fence, req.AuthID, apiKey, effectiveProxy, prefix, fp)
+	shouldRefresh = true
 
 	gen, err = client.WaitForGeneration(ctx, apiKey, gen, cfg.PollInterval(), cfg.MaxWait(), nil)
 	if err != nil {
@@ -892,12 +905,20 @@ func (a *application) handleExecutorExecuteStream(raw []byte) []byte {
 	}
 	fp := juice.KeyFingerprint(apiKey)
 	prefix := juice.SanitizeKeyPrefix(apiKey)
-	cfg, fence := a.tracker.BeginObservation(req.AuthID, fp, a.now())
+	cfg, fence, matched := a.tracker.BeginObservation(req.AuthID, fp, a.now())
 	if !cfg.Enabled {
 		return errorEnvelope(&pluginabi.Error{
 			Code:       pluginabi.ErrorCodeRequestScoped,
 			Message:    "cpa-juice plugin is disabled",
 			HTTPStatus: http.StatusServiceUnavailable,
+		})
+	}
+	if !matched {
+		return errorEnvelope(&pluginabi.Error{
+			Code:              pluginabi.ErrorCodeTransientRateLimit,
+			Message:           "Juice credential was rotated; retry with current credential",
+			HTTPStatus:        http.StatusTooManyRequests,
+			RetryAfterSeconds: 1,
 		})
 	}
 
@@ -929,9 +950,13 @@ func (a *application) handleExecutorExecuteStream(raw []byte) []byte {
 		})
 	}
 	transferredReservation := false
+	shouldRefreshOnExit := false
 	defer func() {
 		if !transferredReservation {
 			a.tracker.ReleaseReservation(req.AuthID, resID, fence, a.now())
+			if shouldRefreshOnExit {
+				a.refreshAccountAsync(cfg, fence, req.AuthID, apiKey, effectiveProxy, prefix, fp)
+			}
 		}
 	}()
 
@@ -955,15 +980,15 @@ func (a *application) handleExecutorExecuteStream(raw []byte) []byte {
 	}
 	gen, err := client.CreateGeneration(createCtx, apiKey, createReq, resID)
 	if err != nil {
+		var ambig *juice.AmbiguousCreateError
+		if errors.As(err, &ambig) {
+			a.tracker.MarkReservationAccepted(req.AuthID, resID, fence, a.now())
+			shouldRefreshOnExit = true
+			return errorEnvelope(juice.MapErrorToPluginError(err, cfg, false))
+		}
 		var apiErr *juice.APIError
 		if errors.As(err, &apiErr) {
 			a.tracker.RecordAPIError(req.AuthID, fp, apiErr, fence, a.now())
-			if apiErr.HTTPStatus == http.StatusPaymentRequired && apiErr.Code == "INSUFFICIENT_FUNDS" {
-				held, _, _, _ := juice.ClassifyInsufficientFunds(apiErr.Details)
-				if !held && !a.tracker.HasAnyOtherEligible(req.AuthID, a.now()) {
-					return errorEnvelope(juice.PoolExhaustedPluginError(""))
-				}
-			}
 		}
 		return errorEnvelope(juice.MapErrorToPluginError(err, cfg, false))
 	}
@@ -1105,7 +1130,6 @@ func (a *application) handleQuotaFetch(raw []byte) []byte {
 			HTTPStatus: http.StatusBadRequest,
 		})
 	}
-	a.recordHostSummary(req.Host)
 	if err := validateJuiceProvider(req.Provider); err != nil {
 		return errorEnvelope(&pluginabi.Error{
 			Code:       pluginabi.ErrorCodeRequestScoped,
@@ -1123,7 +1147,7 @@ func (a *application) handleQuotaFetch(raw []byte) []byte {
 	}
 	fp := juice.KeyFingerprint(apiKey)
 	prefix := juice.SanitizeKeyPrefix(apiKey)
-	cfg, fence := a.tracker.BeginObservation(req.AuthID, fp, a.now())
+	cfg, fence, _ := a.tracker.BeginObservation(req.AuthID, fp, a.now())
 
 	client, err := a.newClient(cfg, proxyURL, req.Host.ProxyURL)
 	if err != nil {
@@ -1169,7 +1193,6 @@ func (a *application) handleQuotaReset(raw []byte) []byte {
 			HTTPStatus: http.StatusBadRequest,
 		})
 	}
-	a.recordHostSummary(req.Host)
 	if err := validateJuiceProvider(req.Provider); err != nil {
 		return errorEnvelope(&pluginabi.Error{
 			Code:       pluginabi.ErrorCodeRequestScoped,
@@ -1187,7 +1210,7 @@ func (a *application) handleQuotaReset(raw []byte) []byte {
 	}
 	fp := juice.KeyFingerprint(apiKey)
 	prefix := juice.SanitizeKeyPrefix(apiKey)
-	cfg, fence := a.tracker.BeginObservation(req.AuthID, fp, a.now())
+	cfg, fence, _ := a.tracker.BeginObservation(req.AuthID, fp, a.now())
 
 	client, err := a.newClient(cfg, proxyURL, req.Host.ProxyURL)
 	if err != nil {
@@ -1312,10 +1335,14 @@ func (a *application) handleAddAccount(baseCtx context.Context, body []byte) []b
 	ctx, cancel := context.WithTimeout(baseCtx, 20*time.Second)
 	defer cancel()
 
+	origEpoch := a.tracker.Epoch()
 	reqStartedAt := a.now()
 	snap, err := client.GetAccount(ctx, apiKey)
 	if err != nil {
 		return mgmtJSON(http.StatusBadRequest, map[string]string{"error": "failed to verify Juice API key: " + juice.SanitizeMessage(err.Error())})
+	}
+	if origEpoch != a.tracker.Epoch() {
+		return mgmtJSON(http.StatusConflict, map[string]string{"error": "plugin configuration changed while verifying account; retry"})
 	}
 
 	label := strings.TrimSpace(input.Label)
@@ -1350,8 +1377,16 @@ func (a *application) handleAddAccount(baseCtx context.Context, body []byte) []b
 					if authID == "" {
 						authID = f.Name
 					}
-					_, fence := a.tracker.BeginObservation(authID, fp, reqStartedAt)
-					st, _ := a.tracker.RecordAccount(authID, f.Label, prefix, fp, snap, fence, a.now())
+					var st juice.AccountState
+					if origEpoch == a.tracker.Epoch() {
+						_, fence, matched := a.tracker.BeginObservation(authID, fp, reqStartedAt)
+						if matched {
+							fence.Epoch = origEpoch
+							st, _ = a.tracker.RecordAccount(authID, f.Label, prefix, fp, snap, fence, a.now())
+						} else {
+							st, _ = a.tracker.Get(authID, a.now())
+						}
+					}
 					return mgmtJSON(http.StatusOK, map[string]any{
 						"file":           f.Name,
 						"path":           f.Path,
@@ -1368,6 +1403,12 @@ func (a *application) handleAddAccount(baseCtx context.Context, body []byte) []b
 		}
 	}
 
+	if authDir == "" {
+		return mgmtJSON(http.StatusServiceUnavailable, map[string]string{
+			"error": "CPA auth directory is not yet known; retry after startup",
+		})
+	}
+
 	stored := juice.StoredAuth{
 		Type:     juice.ProviderID,
 		APIKey:   apiKey,
@@ -1379,67 +1420,83 @@ func (a *application) handleAddAccount(baseCtx context.Context, body []byte) []b
 		return mgmtJSON(http.StatusInternalServerError, map[string]string{"error": "failed to encode auth file"})
 	}
 
-	// Enforce atomic no-clobber on disk when authDir is known, and reject symlinks/non-regular targets on replace.
-	claimedPath := ""
-	if authDir != "" {
-		candidatePath := filepath.Join(authDir, fileName)
-		if !input.Replace {
-			f, err := os.OpenFile(candidatePath, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
-			if err != nil {
-				if os.IsExist(err) {
-					return mgmtJSON(http.StatusConflict, map[string]string{
-						"error": fmt.Sprintf("file %s already exists on disk; set replace=true to overwrite", fileName),
-					})
-				}
-				return mgmtJSON(http.StatusInternalServerError, map[string]string{"error": "failed to claim auth file atomically"})
-			}
-			_, writeErr := f.Write(rawAuth)
-			closeErr := f.Close()
-			if writeErr != nil || closeErr != nil {
-				_ = os.Remove(candidatePath)
-				return mgmtJSON(http.StatusInternalServerError, map[string]string{"error": "failed to write auth file"})
-			}
-			claimedPath = candidatePath
-		} else {
-			if info, err := os.Lstat(candidatePath); err == nil {
-				if !info.Mode().IsRegular() {
-					return mgmtJSON(http.StatusBadRequest, map[string]string{
-						"error": fmt.Sprintf("refusing to replace non-regular target %s", fileName),
-					})
-				}
-			}
-		}
-	} else if !input.Replace {
-		return mgmtJSON(http.StatusServiceUnavailable, map[string]string{
-			"error": "CPA auth directory is not yet known for no-clobber check; retry after startup or set replace=true",
-		})
-	}
-
+	// Mark save in-flight BEFORE writing to disk so background reconciler cannot
+	// prune or race against the newly published file.
 	a.tracker.BeginSave()
 	defer a.tracker.EndSave()
 
-	var saveResp pluginapi.HostAuthSaveResponse
-	if err := a.host(pluginabi.MethodHostAuthSave, pluginapi.HostAuthSaveRequest{
-		Name: fileName,
-		JSON: rawAuth,
-	}, &saveResp); err != nil {
-		if claimedPath != "" {
-			_ = os.Remove(claimedPath)
-		}
-		return mgmtJSON(http.StatusBadGateway, map[string]string{"error": "failed to save auth file to CPA: " + err.Error()})
+	if origEpoch != a.tracker.Epoch() {
+		return mgmtJSON(http.StatusConflict, map[string]string{"error": "plugin configuration changed while saving account; retry"})
 	}
 
-	_, fence := a.tracker.BeginObservation(fileName, fp, reqStartedAt)
-	st, _ := a.tracker.RecordAccount(fileName, label, prefix, fp, snap, fence, a.now())
+	// Publish atomically directly to CPA's authDir (CPA's watcher picks up the file).
+	// Avoids host.auth.save's non-atomic os.WriteFile clobber.
+	candidatePath := filepath.Join(authDir, fileName)
+	if !input.Replace {
+		f, err := os.OpenFile(candidatePath, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+		if err != nil {
+			if os.IsExist(err) {
+				return mgmtJSON(http.StatusConflict, map[string]string{
+					"error": fmt.Sprintf("file %s already exists on disk; set replace=true to overwrite", fileName),
+				})
+			}
+			return mgmtJSON(http.StatusInternalServerError, map[string]string{"error": "failed to claim auth file atomically"})
+		}
+		_, writeErr := f.Write(rawAuth)
+		syncErr := f.Sync()
+		closeErr := f.Close()
+		if writeErr != nil || syncErr != nil || closeErr != nil {
+			_ = os.Remove(candidatePath)
+			return mgmtJSON(http.StatusInternalServerError, map[string]string{"error": "failed to write auth file"})
+		}
+	} else {
+		info, err := os.Lstat(candidatePath)
+		if err != nil && !os.IsNotExist(err) {
+			return mgmtJSON(http.StatusInternalServerError, map[string]string{"error": "failed to inspect existing auth file"})
+		}
+		if err == nil && !info.Mode().IsRegular() {
+			return mgmtJSON(http.StatusBadRequest, map[string]string{
+				"error": fmt.Sprintf("refusing to replace non-regular target %s", fileName),
+			})
+		}
+		tmpFile, err := os.CreateTemp(authDir, ".juice-tmp-*")
+		if err != nil {
+			return mgmtJSON(http.StatusInternalServerError, map[string]string{"error": "failed to create temporary auth file"})
+		}
+		tmpPath := tmpFile.Name()
+		chmodErr := tmpFile.Chmod(0o600)
+		_, writeErr := tmpFile.Write(rawAuth)
+		syncErr := tmpFile.Sync()
+		closeErr := tmpFile.Close()
+		if chmodErr != nil || writeErr != nil || syncErr != nil || closeErr != nil {
+			_ = os.Remove(tmpPath)
+			return mgmtJSON(http.StatusInternalServerError, map[string]string{"error": "failed to write temporary auth file"})
+		}
+		if err := os.Rename(tmpPath, candidatePath); err != nil {
+			_ = os.Remove(tmpPath)
+			return mgmtJSON(http.StatusInternalServerError, map[string]string{"error": "failed to replace auth file atomically"})
+		}
+	}
+
+	var st juice.AccountState
+	if origEpoch == a.tracker.Epoch() {
+		_, authFence := a.tracker.RecordAuthoritativeKey(fileName, fp, reqStartedAt)
+		writeFence := juice.WriteFence{
+			Epoch:       origEpoch,
+			CredVersion: authFence.CredVersion,
+			StartedAt:   reqStartedAt,
+		}
+		st, _ = a.tracker.RecordAccount(fileName, label, prefix, fp, snap, writeFence, a.now())
+	}
 	return mgmtJSON(http.StatusCreated, map[string]any{
 		"file":    fileName,
-		"path":    saveResp.Path,
+		"path":    candidatePath,
 		"account": st,
 	})
 }
 
 func (a *application) refreshAllAccounts(baseCtx context.Context) (int, []string) {
-	invVersion, savesActive := a.tracker.SnapshotInventoryVersion()
+	invVersion, listSeq, savesActive := a.tracker.BeginInventorySnapshot()
 	var listResp struct {
 		Files []pluginapi.HostAuthFileEntry `json:"files"`
 	}
@@ -1477,7 +1534,7 @@ func (a *application) refreshAllAccounts(baseCtx context.Context) (int, []string
 			completedInventory = false
 			break
 		}
-		_, preFence := a.tracker.BeginObservation(t.authID, "", a.now())
+		_, preFence, _ := a.tracker.BeginObservation(t.authID, "", a.now())
 		var getResp pluginapi.HostAuthGetResponse
 		if err := a.host(pluginabi.MethodHostAuthGet, pluginapi.HostAuthGetRequest{AuthIndex: t.entry.AuthIndex}, &getResp); err != nil {
 			a.tracker.MarkUnknown(t.authID, preFence)
@@ -1513,18 +1570,11 @@ func (a *application) refreshAllAccounts(baseCtx context.Context) (int, []string
 			errs = append(errs, fmt.Sprintf("%s: %s", t.authID, juice.SanitizeMessage(err.Error())))
 			continue
 		}
-		st, accepted := a.tracker.RecordAccount(t.authID, t.entry.Label, prefix, fp, snap, fence, a.now())
-		if accepted && st.State == juice.StateAvailable && strings.TrimSpace(t.entry.AuthIndex) != "" {
-			if err := a.host(pluginabi.MethodHostRoutingResetCooldown, pluginapi.HostRoutingResetCooldownRequest{
-				AuthIndex: t.entry.AuthIndex,
-			}, nil); err != nil {
-				errs = append(errs, fmt.Sprintf("%s: reset cooldown failed: %v", t.authID, err))
-			}
-		}
+		_, _ = a.tracker.RecordAccount(t.authID, t.entry.Label, prefix, fp, snap, fence, a.now())
 		refreshed++
 	}
 	if completedInventory && !savesActive && baseCtx.Err() == nil {
-		a.tracker.Prune(known, invVersion)
+		a.tracker.Prune(known, invVersion, listSeq)
 	}
 	return refreshed, errs
 }
@@ -1590,8 +1640,21 @@ func (a *application) emitStreamBounded(ctx context.Context, streamID string, pa
 	case err := <-done:
 		return err
 	case <-ctx.Done():
+		// Close the host stream to unblock CPA's streamBridge.emit before joining.
+		a.closeStream(streamID, &pluginabi.Error{
+			Code:       pluginabi.ErrorCodeStreamTruncated,
+			Message:    "stream emit canceled",
+			HTTPStatus: http.StatusGatewayTimeout,
+		})
+		<-done
 		return ctx.Err()
 	case <-timer.C:
+		a.closeStream(streamID, &pluginabi.Error{
+			Code:       pluginabi.ErrorCodeStreamTruncated,
+			Message:    "stream emit timed out",
+			HTTPStatus: http.StatusGatewayTimeout,
+		})
+		<-done
 		return context.DeadlineExceeded
 	}
 }
@@ -1617,17 +1680,15 @@ func buildQuotaResponse(st juice.AccountState) pluginapi.QuotaFetchResponse {
 		tier = "Exhausted"
 	}
 
-	// Report actual credit availability without a synthetic wallet-size denominator.
+	// Report actual unheld balance fraction without a synthetic wallet-size denominator.
 	creditFraction := 0.0
 	if st.BillingExempt {
 		creditFraction = 1.0
-	} else if st.DesignsLeft > 0 {
-		if st.BalanceUSD > 0 {
-			creditFraction = st.AvailableUSD / st.BalanceUSD
-			if creditFraction > 1.0 {
-				creditFraction = 1.0
-			}
-		} else {
+	} else if st.BalanceUSD > 0 {
+		creditFraction = st.AvailableUSD / st.BalanceUSD
+		if creditFraction < 0 {
+			creditFraction = 0
+		} else if creditFraction > 1.0 {
 			creditFraction = 1.0
 		}
 	}
