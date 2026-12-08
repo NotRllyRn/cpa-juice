@@ -158,6 +158,14 @@ func (a *application) configure(raw []byte, reconfigure bool) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 
+	if reconfigure {
+		// Invalidate cached auth-dir across every hot reload (even invalid ones
+		// that retain the last valid plugin config) until model.static delivers
+		// the fresh HostConfigSummary.
+		a.cachedAuthDir = ""
+		a.awaitingHostSummary = true
+	}
+
 	if parseErr != nil {
 		a.configErr = parseErr.Error()
 		if !reconfigure || !a.hasValidConfig {
@@ -193,12 +201,6 @@ func (a *application) configure(raw []byte, reconfigure bool) {
 	a.configErr = ""
 	a.hasValidConfig = true
 	a.stopping = false
-	if reconfigure {
-		// Invalidate cached auth-dir across hot reloads until model.static
-		// delivers the fresh HostConfigSummary.
-		a.cachedAuthDir = ""
-		a.awaitingHostSummary = true
-	}
 	a.tracker.UpdateConfig(cfg, "")
 	if !prevValid || (cfg.Enabled && !prevEnabled) || cfg.QuotaCacheTTL() != prevTTL {
 		select {
@@ -1181,7 +1183,18 @@ func (a *application) handleExecutorExecute(raw []byte) []byte {
 		Wait:   "none",
 	}
 
-	gen, err := client.CreateGeneration(ctx, apiKey, createReq, resID)
+	createCheck := func() error {
+		if a.host != nil && a.inspectCommittedKey(req.AuthID, fp) != committedAuthActive {
+			return &juice.APIError{
+				HTTPStatus:        http.StatusTooManyRequests,
+				Code:              "CREDENTIAL_INACTIVE",
+				Message:           "Juice credential is disabled, deleted, or rotated; retry with current credential",
+				RetryAfterSeconds: 1,
+			}
+		}
+		return nil
+	}
+	gen, err := client.CreateGenerationWithCheck(ctx, apiKey, createReq, resID, createCheck)
 	if err != nil {
 		var ambig *juice.AmbiguousCreateError
 		if errors.As(err, &ambig) {
@@ -1412,7 +1425,18 @@ func (a *application) handleExecutorExecuteStream(raw []byte) []byte {
 		Images: params.Images,
 		Wait:   "none",
 	}
-	gen, err := client.CreateGeneration(createCtx, apiKey, createReq, resID)
+	createCheck := func() error {
+		if a.host != nil && a.inspectCommittedKey(req.AuthID, fp) != committedAuthActive {
+			return &juice.APIError{
+				HTTPStatus:        http.StatusTooManyRequests,
+				Code:              "CREDENTIAL_INACTIVE",
+				Message:           "Juice credential is disabled, deleted, or rotated; retry with current credential",
+				RetryAfterSeconds: 1,
+			}
+		}
+		return nil
+	}
+	gen, err := client.CreateGenerationWithCheck(createCtx, apiKey, createReq, resID, createCheck)
 	if err != nil {
 		var ambig *juice.AmbiguousCreateError
 		if errors.As(err, &ambig) {
@@ -1996,14 +2020,15 @@ func (a *application) handleAddAccount(baseCtx context.Context, body []byte) []b
 			if err != nil {
 				return mgmtJSON(http.StatusServiceUnavailable, map[string]string{"error": "unable to read existing Juice auth file for duplicate check"})
 			}
-			if existingKey, _, err := juice.ExtractAPIKey(rawJSON); err == nil {
-				if juice.KeyFingerprint(existingKey) == fp {
+			if parsed, isJuiceFile, err := juice.ParseStoredAuth(rawJSON); err == nil && isJuiceFile {
+				if juice.KeyFingerprint(parsed.APIKey) == fp {
 					authID := f.ID
 					if authID == "" {
 						authID = f.Name
 					}
+					isDisabled := f.Disabled || parsed.Disabled
 					var st juice.AccountState
-					if !f.Disabled && origEpoch == a.tracker.Epoch() {
+					if !isDisabled && origEpoch == a.tracker.Epoch() {
 						_, fence, matched := a.tracker.BeginObservation(authID, fp, reqStartedAt)
 						if matched {
 							fence.Epoch = origEpoch
@@ -2016,7 +2041,7 @@ func (a *application) handleAddAccount(baseCtx context.Context, body []byte) []b
 						"file":           f.Name,
 						"path":           f.Path,
 						"already_exists": true,
-						"disabled":       f.Disabled,
+						"disabled":       isDisabled,
 						"account":        st,
 					})
 				}
@@ -2300,7 +2325,7 @@ func (a *application) refreshAllAccounts(baseCtx context.Context) (int, []string
 		// during GetAccount is skipped (and removed from known so Prune drops it).
 		postStatus := a.inspectCommittedKey(t.authID, fp)
 		if postStatus == committedAuthDisabled || postStatus == committedAuthDisabledMismatch {
-			a.tracker.ClearPendingRegistration(t.authID)
+			a.tracker.ClearPendingRegistrationIfFingerprint(t.authID, fp)
 			delete(known, t.authID)
 			continue
 		}

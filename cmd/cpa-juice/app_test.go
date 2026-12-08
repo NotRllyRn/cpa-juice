@@ -2295,6 +2295,67 @@ func TestRound17PlaygroundSlotMidPostDebitDupNullLegacyProxyAndRollbackResume(t 
 	if execDiskDis.OK || genCalls.Load() != 0 {
 		t.Fatalf("disk-disabled credential reached POST /v1/generations: ok=%v calls=%d", execDiskDis.OK, genCalls.Load())
 	}
+
+	// Round 38 regressions:
+	// 1. Invalid plugin.reconfigure must still invalidate cachedAuthDir & set awaitingHostSummary.
+	_ = callApp(t, aAuthDir, pluginabi.MethodModelStatic, pluginapi.StaticModelRequest{
+		Host: pluginapi.HostConfigSummary{AuthDir: oldDir},
+	})
+	_ = callApp(t, aAuthDir, pluginabi.MethodPluginReconfigure, map[string]any{
+		"schema_version": pluginabi.SchemaVersion,
+		"config_yaml":    []byte("base_url: http://evil.example.com\n"),
+	})
+	if _, cachedDir := aAuthDir.getCachedHostInfo(); cachedDir != "" || !aAuthDir.isAwaitingHostSummary() {
+		t.Fatalf("invalid plugin.reconfigure failed to invalidate cachedAuthDir/awaitingHostSummary: dir=%q awaiting=%v", cachedDir, aAuthDir.isAwaitingHostSummary())
+	}
+
+	// 2. Duplicate POST /accounts on a disk-disabled file (stale f.Disabled=false) must NOT add to pool and must return disabled:true.
+	dupDisEnv := callApp(t, aDiskDis, pluginabi.MethodManagementHandle, pluginapi.ManagementRequest{
+		Method: http.MethodPost,
+		Path:   "/v0/management/cpa-juice/accounts",
+		Body:   []byte(`{"api_key":"ms_live_disk_dis_key_12345"}`),
+	})
+	// Re-point aDiskDis at srvDis so GetAccount succeeds for the duplicate check.
+	_ = callApp(t, aDiskDis, pluginabi.MethodPluginRegister, map[string]any{
+		"schema_version": pluginabi.SchemaVersion,
+		"config_yaml":    []byte("enabled: true\nbase_url: " + srvDis.URL + "\n"),
+	})
+	dupDisEnv = callApp(t, aDiskDis, pluginabi.MethodManagementHandle, pluginapi.ManagementRequest{
+		Method: http.MethodPost,
+		Path:   "/v0/management/cpa-juice/accounts",
+		Body:   []byte(`{"api_key":"ms_live_disk_dis_key_12345"}`),
+	})
+	var mrDupDis pluginapi.ManagementResponse
+	_ = json.Unmarshal(dupDisEnv.Result, &mrDupDis)
+	if mrDupDis.StatusCode != http.StatusOK || !strings.Contains(string(mrDupDis.Body), `"disabled":true`) {
+		t.Fatalf("expected duplicate add on disk-disabled file to return disabled:true, got %d: %s", mrDupDis.StatusCode, string(mrDupDis.Body))
+	}
+	if sum := aDiskDis.tracker.Summary(time.Now()); sum.TotalAccounts != 0 {
+		t.Fatalf("duplicate add on disk-disabled file added it to pool totals: %+v", sum)
+	}
+
+	// 3. CreateGenerationWithCheck must stop before retry POST when credential becomes disabled after 503,
+	//    and return AmbiguousCreateError because attempt 0 already reached Juice.
+	var retryPosts atomic.Int32
+	srvRetry := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		retryPosts.Add(1)
+		w.WriteHeader(http.StatusServiceUnavailable)
+		_, _ = w.Write([]byte(`{"error":{"code":"UNAVAILABLE","message":"temporary"}}`))
+	}))
+	defer srvRetry.Close()
+	clRetry := juice.NewClient(srvRetry.URL, nil)
+	var disabledOnRetry atomic.Bool
+	_, retryErr := clRetry.CreateGenerationWithCheck(context.Background(), "ms_live_retry_dis_123456", juice.CreateGenerationRequest{Prompt: "hi"}, "idem-r38", func() error {
+		if disabledOnRetry.Load() {
+			return &juice.APIError{HTTPStatus: http.StatusTooManyRequests, Code: "CREDENTIAL_INACTIVE", Message: "disabled"}
+		}
+		disabledOnRetry.Store(true)
+		return nil
+	})
+	var ambRetry *juice.AmbiguousCreateError
+	if retryPosts.Load() != 1 || !errors.As(retryErr, &ambRetry) {
+		t.Fatalf("expected 1 POST + AmbiguousCreateError when disabled during retry backoff, got posts=%d err=%v", retryPosts.Load(), retryErr)
+	}
 }
 
 func mustJSONString(s string) string {

@@ -573,6 +573,13 @@ func (c *Client) GetModels(ctx context.Context, apiKey string) ([]ModelEntry, er
 }
 
 func (c *Client) CreateGeneration(ctx context.Context, apiKey string, reqBody CreateGenerationRequest, idempotencyKey string) (Generation, error) {
+	return c.CreateGenerationWithCheck(ctx, apiKey, reqBody, idempotencyKey, nil)
+}
+
+// CreateGenerationWithCheck creates a generation, invoking canAttempt (when
+// non-nil) immediately before each POST attempt so a credential disabled or
+// rotated during retry backoff is never billed on a subsequent attempt.
+func (c *Client) CreateGenerationWithCheck(ctx context.Context, apiKey string, reqBody CreateGenerationRequest, idempotencyKey string, canAttempt func() error) (Generation, error) {
 	if ctx.Err() != nil {
 		return Generation{}, ctx.Err()
 	}
@@ -603,6 +610,14 @@ func (c *Client) CreateGeneration(ctx context.Context, apiKey string, reqBody Cr
 				timer.Stop()
 				return Generation{}, &AmbiguousCreateError{Cause: ctx.Err()}
 			case <-timer.C:
+			}
+		}
+		if canAttempt != nil {
+			if checkErr := canAttempt(); checkErr != nil {
+				if ambiguous {
+					return Generation{}, &AmbiguousCreateError{Cause: checkErr}
+				}
+				return Generation{}, checkErr
 			}
 		}
 
