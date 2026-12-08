@@ -33,6 +33,5 @@ typedef struct {
 int cliproxy_plugin_init(const cliproxy_host_api* host, cliproxy_plugin_api* plugin);
 int cpa_juice_host_call(const char* method, const uint8_t* req, size_t len, cliproxy_buffer* out);
 void cpa_juice_host_free(void* ptr, size_t len);
-void cpa_juice_mark_quiesced(void);
 
 #endif

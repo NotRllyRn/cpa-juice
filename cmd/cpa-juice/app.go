@@ -1516,11 +1516,37 @@ func (a *application) handleQuotaFetch(raw []byte) []byte {
 	}
 	fp := juice.KeyFingerprint(apiKey)
 	prefix := juice.SanitizeKeyPrefix(apiKey)
-	cfg, fence, matched := a.tracker.BeginObservation(req.AuthID, fp, a.now())
-	if !matched && a.verifyCommittedKey(req.AuthID, fp) {
-		if adoptedCfg, adoptedFence, adopted := a.tracker.AdoptVerifiedKey(req.AuthID, fp, fence, a.now()); adopted {
-			cfg = adoptedCfg
-			fence = adoptedFence
+	cfg, fence, matched, exists := a.tracker.PeekObservationWithExists(req.AuthID, fp, a.now())
+	trackInPool := true
+	superseded := false
+	if !matched {
+		if a.verifyCommittedKey(req.AuthID, fp) {
+			if adoptedCfg, adoptedFence, adopted := a.tracker.AdoptVerifiedKey(req.AuthID, fp, fence, a.now()); adopted {
+				cfg = adoptedCfg
+				fence = adoptedFence
+			}
+		} else {
+			trackInPool = false
+			superseded = true
+		}
+	} else if !exists {
+		if a.host != nil && !a.verifyCommittedKey(req.AuthID, fp) {
+			// Untracked disabled or uncommitted CPA credential: return live quota
+			// without inserting it into pool totals.
+			trackInPool = false
+		} else {
+			cfg, fence, matched = a.tracker.BeginObservation(req.AuthID, fp, a.now())
+			if !matched {
+				if a.verifyCommittedKey(req.AuthID, fp) {
+					if adoptedCfg, adoptedFence, adopted := a.tracker.AdoptVerifiedKey(req.AuthID, fp, fence, a.now()); adopted {
+						cfg = adoptedCfg
+						fence = adoptedFence
+					}
+				} else {
+					trackInPool = false
+					superseded = true
+				}
+			}
 		}
 	}
 
@@ -1539,12 +1565,22 @@ func (a *application) handleQuotaFetch(raw []byte) []byte {
 	snap, err := client.GetAccount(ctx, apiKey)
 	if err != nil {
 		var apiErr *juice.APIError
-		if errors.As(err, &apiErr) {
+		if trackInPool && errors.As(err, &apiErr) {
 			a.tracker.RecordAPIError(req.AuthID, fp, apiErr, fence, a.now())
 		}
 		return errorEnvelope(juice.MapErrorToPluginError(err, cfg, false))
 	}
 
+	if !trackInPool {
+		if superseded {
+			return errorEnvelope(&pluginabi.Error{
+				Code:       pluginabi.ErrorCodeRequestScoped,
+				Message:    "quota fetch superseded by configuration or credential change; retry",
+				HTTPStatus: http.StatusConflict,
+			})
+		}
+		return okEnvelope(buildQuotaResponse(juice.BuildAccountState(req.AuthID, "", prefix, &snap, cfg, a.now())))
+	}
 	st, accepted := a.tracker.RecordAccount(req.AuthID, "", prefix, fp, snap, fence, a.now())
 	if !accepted && !a.tracker.IsCurrentKey(req.AuthID, fp, fence.Epoch) {
 		return errorEnvelope(&pluginabi.Error{
@@ -1592,11 +1628,39 @@ func (a *application) handleQuotaReset(raw []byte) []byte {
 	}
 	fp := juice.KeyFingerprint(apiKey)
 	prefix := juice.SanitizeKeyPrefix(apiKey)
-	cfg, fence, matched := a.tracker.BeginObservation(req.AuthID, fp, a.now())
-	if !matched && a.verifyCommittedKey(req.AuthID, fp) {
-		if adoptedCfg, adoptedFence, adopted := a.tracker.AdoptVerifiedKey(req.AuthID, fp, fence, a.now()); adopted {
-			cfg = adoptedCfg
-			fence = adoptedFence
+	cfg, fence, matched, exists := a.tracker.PeekObservationWithExists(req.AuthID, fp, a.now())
+	if !matched {
+		if a.verifyCommittedKey(req.AuthID, fp) {
+			if adoptedCfg, adoptedFence, adopted := a.tracker.AdoptVerifiedKey(req.AuthID, fp, fence, a.now()); adopted {
+				cfg = adoptedCfg
+				fence = adoptedFence
+			}
+		} else {
+			return okEnvelope(pluginapi.QuotaResetResponse{
+				Success: false,
+				Message: "refresh was superseded by newer account state; retry",
+			})
+		}
+	} else if !exists {
+		if a.host != nil && !a.verifyCommittedKey(req.AuthID, fp) {
+			return okEnvelope(pluginapi.QuotaResetResponse{
+				Success: false,
+				Message: "credential is disabled or not active in CPA",
+			})
+		}
+		cfg, fence, matched = a.tracker.BeginObservation(req.AuthID, fp, a.now())
+		if !matched {
+			if a.verifyCommittedKey(req.AuthID, fp) {
+				if adoptedCfg, adoptedFence, adopted := a.tracker.AdoptVerifiedKey(req.AuthID, fp, fence, a.now()); adopted {
+					cfg = adoptedCfg
+					fence = adoptedFence
+				}
+			} else {
+				return okEnvelope(pluginapi.QuotaResetResponse{
+					Success: false,
+					Message: "refresh was superseded by newer account state; retry",
+				})
+			}
 		}
 	}
 

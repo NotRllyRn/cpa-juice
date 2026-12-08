@@ -222,6 +222,13 @@ func (t *Tracker) IsCurrentKey(authID, fingerprint string, expectedEpoch uint64)
 // mutating any account record. Use when a subsequent validation step (such as
 // an on-disk file check) may reject the request before touching pool state.
 func (t *Tracker) PeekObservation(authID, fingerprint string, now time.Time) (Config, WriteFence, bool) {
+	cfg, fence, matched, _ := t.PeekObservationWithExists(authID, fingerprint, now)
+	return cfg, fence, matched
+}
+
+// PeekObservationWithExists is like PeekObservation and also reports whether
+// authID currently has an active record in the tracker.
+func (t *Tracker) PeekObservationWithExists(authID, fingerprint string, now time.Time) (Config, WriteFence, bool, bool) {
 	t.mu.RLock()
 	defer t.mu.RUnlock()
 	rec, exists := t.accounts[authID]
@@ -233,14 +240,14 @@ func (t *Tracker) PeekObservation(authID, fingerprint string, now time.Time) (Co
 				PruneSeq:          tombSeq - 1,
 				ObservedTombstone: true,
 				StartedAt:         now,
-			}, false
+			}, false, false
 		}
 		return t.cfg, WriteFence{
 			Epoch:       t.epoch,
 			CredVersion: 0,
 			PruneSeq:    t.pruneSeq,
 			StartedAt:   now,
-		}, true
+		}, true, false
 	}
 	if fingerprint != "" && rec.keyFingerprint != "" && rec.keyFingerprint != fingerprint {
 		return t.cfg, WriteFence{
@@ -248,14 +255,14 @@ func (t *Tracker) PeekObservation(authID, fingerprint string, now time.Time) (Co
 			CredVersion: rec.credVersion,
 			PruneSeq:    t.pruneSeq,
 			StartedAt:   now,
-		}, false
+		}, false, true
 	}
 	return t.cfg, WriteFence{
 		Epoch:       t.epoch,
 		CredVersion: rec.credVersion,
 		PruneSeq:    t.pruneSeq,
 		StartedAt:   now,
-	}, true
+	}, true, true
 }
 
 // BeginObservation captures (Config, WriteFence) for an execution or quota read.
@@ -488,6 +495,57 @@ func (t *Tracker) RecordAccount(authID, label, keyPrefix, fingerprint string, sn
 	}
 
 	return t.effectiveStateLocked(rec, now), true
+}
+
+// BuildAccountState classifies a GetAccount snapshot into an ephemeral
+// AccountState without mutating the tracker (e.g. for disabled CPA credentials).
+func BuildAccountState(authID, label, keyPrefix string, snap *AccountSnapshot, cfg Config, now time.Time) AccountState {
+	st := AccountState{AuthID: authID}
+	if snap == nil {
+		st.State = StateUnknown
+		return st
+	}
+	if label != "" {
+		st.Label = label
+	} else if snap.Auth.Name != "" {
+		st.Label = snap.Auth.Name
+	}
+	st.KeyPrefix = keyPrefix
+	st.Enabled = snap.Enabled
+	st.BalanceUSD = snap.Credits.BalanceUSD
+	st.AvailableUSD = snap.Credits.AvailableUSD
+	st.HeldUSD = snap.Credits.HeldUSD
+	st.InFlightDesigns = snap.Credits.InFlightDesigns
+	st.EstimatedPerDesignUSD = snap.Credits.EstimatedPerDesignUSD
+	if st.EstimatedPerDesignUSD <= 0 {
+		st.EstimatedPerDesignUSD = 0.60
+	}
+	st.DesignsLeft = snap.Credits.DesignsLeft
+	st.BillingExempt = snap.Credits.BillingExempt
+	st.ActiveJobs = snap.ActiveJobs
+	if snap.Limits.MaxActiveJobs != nil {
+		st.MaxActiveJobs = *snap.Limits.MaxActiveJobs
+	}
+	st.LastCheckedAt = now
+	switch {
+	case !snap.Enabled:
+		st.State = StateDisabled
+		st.CooldownUntil = now.Add(cfg.ExhaustedCooldown())
+	case !snap.Credits.BillingExempt && snap.Credits.DesignsLeft <= 0:
+		if snap.Credits.InFlightDesigns > 0 && snap.Credits.BalanceUSD >= st.EstimatedPerDesignUSD {
+			st.State = StateHeld
+			st.CooldownUntil = now.Add(cfg.HeldCooldown())
+		} else {
+			st.State = StateExhausted
+			st.CooldownUntil = now.Add(cfg.ExhaustedCooldown())
+		}
+	case st.MaxActiveJobs > 0 && snap.ActiveJobs >= st.MaxActiveJobs:
+		st.State = StateConcurrencyLimited
+		st.CooldownUntil = now.Add(15 * time.Second)
+	default:
+		st.State = StateAvailable
+	}
+	return st
 }
 
 // RecordAPIError mutates account state ONLY for exact unnormalized wire status+code

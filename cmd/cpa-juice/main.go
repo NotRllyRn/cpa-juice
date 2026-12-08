@@ -57,9 +57,6 @@ func goPluginCall(method *C.char, req *C.uint8_t, n C.size_t, out *C.cliproxy_bu
 	}
 	m := C.GoString(method)
 	writeResponse(out, app.handle(m, raw))
-	if m == pluginabi.MethodPluginQuiesce {
-		C.cpa_juice_mark_quiesced()
-	}
 	return 0
 }
 

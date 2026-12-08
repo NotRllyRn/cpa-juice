@@ -177,6 +177,49 @@ def main() -> int:
     shut = rpc_call(plugin, "plugin.shutdown", {})
     assert shut["ok"] is True
     plugin.shutdown()
+
+    # Round 28 C-ABI lifecycle regressions:
+    # 1. Retired client receiving an ordinary RPC while B is owner must NOT
+    #    reclaim ownership or clear its quiesced flag and block C's reload.
+    pA, pB, pC = PluginAPI(), PluginAPI(), PluginAPI()
+    assert lib.cliproxy_plugin_init(ctypes.byref(host), ctypes.byref(pA)) == 0
+    assert rpc_call(pA, "plugin.register", {"schema_version": 10, "config_yaml": ""})["ok"]
+    assert rpc_call(pA, "plugin.quiesce", {})["ok"]
+    assert lib.cliproxy_plugin_init(ctypes.byref(host), ctypes.byref(pB)) == 0
+    assert rpc_call(pB, "plugin.register", {"schema_version": 10, "config_yaml": ""})["ok"]
+    # Late ordinary RPC on retired client A while B owns the plugin.
+    late_pick = rpc_call(pA, "scheduler.pick", {"Provider": "codex", "Candidates": [{"ID": "c1", "Provider": "codex"}]})
+    assert late_pick["ok"] is True
+    assert rpc_call(pB, "plugin.quiesce", {})["ok"]
+    # Next same-image reload C must still succeed even though A was never shut down yet.
+    assert lib.cliproxy_plugin_init(ctypes.byref(host), ctypes.byref(pC)) == 0
+    assert rpc_call(pC, "plugin.register", {"schema_version": 10, "config_yaml": ""})["ok"]
+    pA.shutdown()
+    pB.shutdown()
+    pC.shutdown()
+
+    # 2. 17+ sequential reloads + delayed shutdown of client 0 after partial unload
+    #    must NOT recycle slot 0 or stop the newly loaded client.
+    clients = []
+    for _ in range(18):
+        p = PluginAPI()
+        assert lib.cliproxy_plugin_init(ctypes.byref(host), ctypes.byref(p)) == 0
+        assert rpc_call(p, "plugin.register", {"schema_version": 10, "config_yaml": ""})["ok"]
+        assert rpc_call(p, "plugin.quiesce", {})["ok"]
+        clients.append(p)
+    # Shut down all except client 0 (simulating delayed shutdown of client 0).
+    for p in clients[1:]:
+        p.shutdown()
+    # Reload fresh client while client 0's shutdown is still pending.
+    pFresh = PluginAPI()
+    assert lib.cliproxy_plugin_init(ctypes.byref(host), ctypes.byref(pFresh)) == 0
+    assert rpc_call(pFresh, "plugin.register", {"schema_version": 10, "config_yaml": ""})["ok"]
+    # Now client 0's delayed shutdown finally runs; pFresh must remain operational!
+    clients[0].shutdown()
+    st_fresh = rpc_call(pFresh, "management.handle", {"Method": "GET", "Path": "/v0/management/cpa-juice/status"})
+    assert st_fresh["ok"] is True, st_fresh
+    pFresh.shutdown()
+
     print("ABI smoke test passed:", sys.argv[1])
     return 0
 

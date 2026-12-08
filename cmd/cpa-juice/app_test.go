@@ -1635,4 +1635,30 @@ func TestRound17PlaygroundSlotMidPostDebitDupNullLegacyProxyAndRollbackResume(t 
 	if aDis.verifyCommittedKey("dis.json", juice.KeyFingerprint("ms_live_disabled_key_12345")) {
 		t.Fatal("verifyCommittedKey accepted disabled CPA credential")
 	}
+	// Round 28 regression: quota.fetch and quota.reset on a never-tracked disabled
+	// CPA credential must NOT insert it into tracker/pool totals.
+	qDisEnv := callApp(t, aDis, pluginabi.MethodQuotaFetch, pluginapi.QuotaFetchRequest{
+		AuthID:      "dis.json",
+		Provider:    "juice",
+		StorageJSON: []byte(`{"type":"juice","api_key":"ms_live_disabled_key_12345"}`),
+	})
+	if !qDisEnv.OK {
+		t.Fatalf("quota.fetch on disabled credential should still return live quota: %+v", qDisEnv.Error)
+	}
+	if sum := aDis.tracker.Summary(time.Now()); sum.TotalAccounts != 0 {
+		t.Fatalf("quota.fetch added disabled CPA credential to pool totals: %+v", sum)
+	}
+	qrDisEnv := callApp(t, aDis, pluginabi.MethodQuotaReset, pluginapi.QuotaResetRequest{
+		AuthID:      "dis.json",
+		Provider:    "juice",
+		StorageJSON: []byte(`{"type":"juice","api_key":"ms_live_disabled_key_12345"}`),
+	})
+	var qrDisResp pluginapi.QuotaResetResponse
+	_ = json.Unmarshal(qrDisEnv.Result, &qrDisResp)
+	if qrDisResp.Success {
+		t.Fatalf("quota.reset should not report Success=true for disabled CPA credential: %+v", qrDisResp)
+	}
+	if sum := aDis.tracker.Summary(time.Now()); sum.TotalAccounts != 0 {
+		t.Fatalf("quota.reset added disabled CPA credential to pool totals: %+v", sum)
+	}
 }
