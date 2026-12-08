@@ -1487,4 +1487,29 @@ func TestRound17PlaygroundSlotMidPostDebitDupNullLegacyProxyAndRollbackResume(t 
 	if _, exists := tr.Get("prov.json", now.Add(3*time.Second)); exists {
 		t.Fatal("provisional adoption prevented same-pass Prune after file deletion")
 	}
+
+	// 6. Round 21 regressions:
+	// - 402 losing watermark race against mid-POST snapshot synchronously blocks admission via needsReconcile.
+	_, f402w, _ := tr.BeginObservation("w402.json", "fp-w402", now)
+	tr.RecordAccount("w402.json", "w402", "ms_live_w...", "fp-w402", juice.AccountSnapshot{
+		Enabled: true, ActiveJobs: 0, Limits: juice.AccountLimits{MaxActiveJobs: &max2},
+		Credits: juice.AccountCredits{AvailableUSD: 3.0, BalanceUSD: 3.0, EstimatedPerDesignUSD: 0.6, DesignsLeft: 5},
+	}, f402w, now)
+	_, fCreate402, _ := tr.BeginObservation("w402.json", "fp-w402", now.Add(time.Second))
+	_, fMid402, _ := tr.BeginObservation("w402.json", "fp-w402", now.Add(2*time.Second))
+	tr.RecordAccount("w402.json", "w402", "ms_live_w...", "fp-w402", juice.AccountSnapshot{
+		Enabled: true, ActiveJobs: 0, Limits: juice.AccountLimits{MaxActiveJobs: &max2},
+		Credits: juice.AccountCredits{AvailableUSD: 3.0, BalanceUSD: 3.0, EstimatedPerDesignUSD: 0.6, DesignsLeft: 5},
+	}, fMid402, now.Add(2*time.Second))
+	tr.RecordAPIError("w402.json", "fp-w402", &juice.APIError{HTTPStatus: 402, Code: "INSUFFICIENT_FUNDS", WireCode: "INSUFFICIENT_FUNDS"}, fCreate402, now.Add(3*time.Second))
+	if tr.TryReserve("w402.json", "rAfter402", f402w, now.Add(3*time.Second)) {
+		t.Fatal("402 losing watermark race did not synchronously block admission")
+	}
+	// - 401 UNAUTHORIZED clears needsReconcile so revoked key returns 503 auth_unavailable, NOT 429 busy!
+	_, fRev, _ := tr.BeginObservation("w402.json", "fp-w402", now.Add(4*time.Second))
+	tr.RecordAPIError("w402.json", "fp-w402", &juice.APIError{HTTPStatus: 401, Code: "UNAUTHORIZED", WireCode: "UNAUTHORIZED"}, fRev, now.Add(4*time.Second))
+	pickRev := tr.PickCandidate([]juice.Candidate{{AuthID: "w402.json", Priority: 1}}, false, now.Add(5*time.Second))
+	if !pickRev.Reject || pickRev.HTTPStatus != http.StatusServiceUnavailable || pickRev.RejectCode != "auth_unavailable" {
+		t.Fatalf("revoked key after needsReconcile reported wrong status/code: %+v", pickRev)
+	}
 }

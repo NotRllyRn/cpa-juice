@@ -526,6 +526,13 @@ func (t *Tracker) RecordAPIError(authID, fingerprint string, apiErr *APIError, f
 		}
 	}
 	if !rec.watermark.IsZero() && startedAt.Before(rec.watermark) {
+		// If a 402 INSUFFICIENT_FUNDS loses a watermark race against an overlapping
+		// mid-POST quota snapshot, synchronously block admission until refreshAccountAsync
+		// reconciles the real balance.
+		if apiErr.HTTPStatus == 402 && apiErr.WireCode == "INSUFFICIENT_FUNDS" &&
+			rec.state.State != StateUnauthorized && rec.state.State != StateDisabled {
+			rec.needsReconcile = true
+		}
 		return
 	}
 	if fingerprint != "" {
@@ -537,6 +544,7 @@ func (t *Tracker) RecordAPIError(authID, fingerprint string, apiErr *APIError, f
 	case apiErr.HTTPStatus == 402 && apiErr.WireCode == "INSUFFICIENT_FUNDS":
 		rec.watermark = startedAt
 		rec.lastVerifiedAt = startedAt
+		rec.needsReconcile = false
 		st.LastError = apiErr.PublicMessage()
 		held, bal, inFlight, est := ClassifyInsufficientFunds(apiErr.Details)
 		if apiErr.Details != nil {
@@ -589,6 +597,7 @@ func (t *Tracker) RecordAPIError(authID, fingerprint string, apiErr *APIError, f
 	case apiErr.HTTPStatus == 401 && apiErr.WireCode == "UNAUTHORIZED":
 		rec.watermark = startedAt
 		rec.lastVerifiedAt = startedAt
+		rec.needsReconcile = false
 		st.LastError = apiErr.PublicMessage()
 		st.State = StateUnauthorized
 		st.CooldownUntil = now.Add(t.cfg.ExhaustedCooldown())
@@ -596,6 +605,7 @@ func (t *Tracker) RecordAPIError(authID, fingerprint string, apiErr *APIError, f
 	case apiErr.HTTPStatus == 403 && apiErr.WireCode == "PLATFORM_ACCESS_DISABLED":
 		rec.watermark = startedAt
 		rec.lastVerifiedAt = startedAt
+		rec.needsReconcile = false
 		st.LastError = apiErr.PublicMessage()
 		st.Enabled = false
 		st.State = StateDisabled
@@ -719,7 +729,6 @@ func (t *Tracker) ReleaseReservation(authID, resID string, fence WriteFence, fin
 					rec.state.State = StateHeld
 					rec.state.CooldownUntil = finishedAt.Add(t.cfg.HeldCooldown())
 				}
-				rec.state.LastCheckedAt = time.Time{}
 			}
 		}
 	}
@@ -759,7 +768,7 @@ func (t *Tracker) ShouldRefresh(authID string, now time.Time) bool {
 	defer t.mu.RUnlock()
 
 	rec, ok := t.accounts[authID]
-	if !ok || rec.state.LastCheckedAt.IsZero() {
+	if !ok || rec.needsReconcile || rec.state.LastCheckedAt.IsZero() {
 		return true
 	}
 	return now.Sub(rec.state.LastCheckedAt) >= t.cfg.QuotaCacheTTL()
@@ -899,6 +908,10 @@ func (t *Tracker) PickCandidate(candidates []Candidate, mixedProviders bool, now
 
 	for _, cand := range candidates {
 		rec, ok := t.accounts[cand.AuthID]
+		if ok && (rec.state.State == StateUnauthorized || rec.state.State == StateDisabled) {
+			unavailableIDs = append(unavailableIDs, cand.AuthID)
+			continue
+		}
 		if ok && now.Before(rec.serverCooldownUntil) {
 			concurrencyCount++
 			unavailableIDs = append(unavailableIDs, cand.AuthID)

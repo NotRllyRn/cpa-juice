@@ -2010,8 +2010,9 @@ func (a *application) refreshAllAccounts(baseCtx context.Context) (int, []string
 			errs = append(errs, fmt.Sprintf("%s: %s", t.authID, juice.SanitizeMessage(err.Error())))
 			continue
 		}
-		_, _ = a.tracker.RecordAccount(t.authID, t.entry.Label, prefix, fp, snap, fence, a.now())
-		refreshed++
+		if _, accepted := a.tracker.RecordAccount(t.authID, t.entry.Label, prefix, fp, snap, fence, a.now()); accepted {
+			refreshed++
+		}
 	}
 	if completedInventory && !savesActive && baseCtx.Err() == nil {
 		a.tracker.Prune(known, invVersion, listSeq, listStartedAt)
