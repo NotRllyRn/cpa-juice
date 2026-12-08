@@ -936,3 +936,83 @@ func TestRound11TombstoneFlagDiskRotationMetadataFIFOAndPendingPrune(t *testing.
 		t.Fatalf("expected FIFO path to be rejected locally without host.auth.get; err=%v called=%v", err, hostGetCalled.Load())
 	}
 }
+
+func TestRound13FreshRefreshRelativeAuthDirSymlinkReadAndNoMutateOn409(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"jsonrpc":"2.0","id":1,"result":{"structuredContent":{"auth":{"type":"api_key","id":"k_fresh","name":"fresh","prefix":"ms_live_fres"},"enabled":true,"active_jobs":0,"limits":{"max_active_jobs":12},"credits":{"available_usd":3,"balance_usd":3,"held_usd":0,"in_flight_designs":0,"estimated_per_design_usd":0.6,"designs_left":5,"billing_exempt":false}}}}`))
+	}))
+	defer srv.Close()
+
+	dir := t.TempDir()
+	// 1. Fresh minimal auth file parsed via auth.parse -> CPA merges key_prefix into StorageJSON -> auth.refresh MUST succeed!
+	minimalJSON := []byte(`{"type":"juice","api_key":"ms_live_fresh_key_1234567"}`)
+	freshPath := filepath.Join(dir, "fresh.json")
+	if err := os.WriteFile(freshPath, minimalJSON, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	a := newApplication(func(method string, payload any, dst any) error { return nil })
+	defer a.stop()
+	_ = callApp(t, a, pluginabi.MethodPluginRegister, map[string]any{
+		"schema_version": pluginabi.SchemaVersion,
+		"config_yaml":    []byte("enabled: true\nbase_url: " + srv.URL + "\n"),
+	})
+	pEnv := callApp(t, a, pluginabi.MethodAuthParse, pluginapi.AuthParseRequest{
+		FileName: "fresh.json",
+		Provider: "juice",
+		RawJSON:  minimalJSON,
+	})
+	var pResp pluginapi.AuthParseResponse
+	if !pEnv.OK || json.Unmarshal(pEnv.Result, &pResp) != nil || pResp.Auth.Attributes["raw_json_sha256"] == "" {
+		t.Fatalf("auth.parse missing raw_json_sha256: ok=%v attrs=%+v", pEnv.OK, pResp.Auth.Attributes)
+	}
+	pResp.Auth.Attributes["path"] = freshPath
+	// Simulate CPA merging Metadata["key_prefix"] into StorageJSON before calling auth.refresh.
+	mergedStorage := []byte(`{"type":"juice","api_key":"ms_live_fresh_key_1234567","key_prefix":"ms_live_fres..."}`)
+	refEnv := callApp(t, a, pluginabi.MethodAuthRefresh, pluginapi.AuthRefreshRequest{
+		AuthID:       "fresh.json",
+		AuthProvider: "juice",
+		StorageJSON:  mergedStorage,
+		Attributes:   pResp.Auth.Attributes,
+	})
+	if !refEnv.OK {
+		t.Fatalf("fresh auth file failed auth.refresh when CPA merged key_prefix: %+v", refEnv.Error)
+	}
+
+	// 2. Rejected auth.refresh (file deleted on disk) must NOT mutate tracker balance!
+	deletedPath := filepath.Join(dir, "gone.json")
+	goneEnv := callApp(t, a, pluginabi.MethodAuthRefresh, pluginapi.AuthRefreshRequest{
+		AuthID:       "gone.json",
+		AuthProvider: "juice",
+		StorageJSON:  []byte(`{"type":"juice","api_key":"ms_live_gone_key_12345678"}`),
+		Attributes:   map[string]string{"path": deletedPath},
+	})
+	if goneEnv.OK || goneEnv.Error == nil || goneEnv.Error.HTTPStatus != http.StatusConflict {
+		t.Fatalf("expected 409 for deleted file auth.refresh, got ok=%v err=%+v", goneEnv.OK, goneEnv.Error)
+	}
+	if st, ok := a.tracker.Get("gone.json", time.Now()); ok && st.State != juice.StateUnknown {
+		t.Fatalf("rejected auth.refresh mutated tracker state: %+v", st)
+	}
+
+	// 3. Symlink targeting a regular JSON file must succeed in readRegularFileLimited.
+	linkPath := filepath.Join(dir, "symlink.json")
+	if err := os.Symlink(freshPath, linkPath); err != nil {
+		t.Fatal(err)
+	}
+	gotBytes, err := readRegularFileLimited(linkPath, 1<<20)
+	if err != nil || string(gotBytes) != string(minimalJSON) {
+		t.Fatalf("expected symlink to regular file to succeed, err=%v got=%q", err, string(gotBytes))
+	}
+
+	// 4. Relative auth-dir vs absolute live file path must normalize to the same directory.
+	wd, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	relDir, err := filepath.Rel(wd, dir)
+	if err == nil {
+		if normalizeDirPath(relDir) != normalizeDirPath(dir) {
+			t.Fatalf("normalizeDirPath mismatch: rel=%q abs=%q", normalizeDirPath(relDir), normalizeDirPath(dir))
+		}
+	}
+}

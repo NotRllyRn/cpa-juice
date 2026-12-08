@@ -2,6 +2,8 @@ package main
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -468,6 +470,7 @@ func (a *application) handleAuthParse(raw []byte) []byte {
 	// Attributes["api_key"] (with auth_kind=oauth) so CPA bumps CredentialVersion on key rotation.
 	storageBytes := append([]byte(nil), req.RawJSON...)
 	fp := juice.KeyFingerprint(stored.APIKey)
+	rawHash := canonicalJSONHash(req.RawJSON)
 
 	return okEnvelope(pluginapi.AuthParseResponse{
 		Handled: true,
@@ -482,24 +485,20 @@ func (a *application) handleAuthParse(raw []byte) []byte {
 				"key_prefix": juice.SanitizeKeyPrefix(stored.APIKey),
 			},
 			Attributes: map[string]string{
-				"key_prefix": juice.SanitizeKeyPrefix(stored.APIKey),
-				"api_key":    fp,
-				"auth_kind":  "oauth",
+				"key_prefix":      juice.SanitizeKeyPrefix(stored.APIKey),
+				"api_key":         fp,
+				"auth_kind":       "oauth",
+				"raw_json_sha256": rawHash,
 			},
 		},
 	})
 }
 
-// readRegularFileLimited safely reads up to maxBytes from a regular file using
-// O_NONBLOCK + fstat so FIFOs, sockets, symlinks, or device nodes can never hang.
+// readRegularFileLimited safely reads up to maxBytes from a regular file (including
+// symlinks targeting a regular file, matching CPA's filestore) using O_NONBLOCK +
+// fstat + post-read os.SameFile verification so FIFOs never hang and atomic
+// replacements during read are detected.
 func readRegularFileLimited(path string, maxBytes int64) ([]byte, error) {
-	info, err := os.Lstat(path)
-	if err != nil {
-		return nil, err
-	}
-	if !info.Mode().IsRegular() {
-		return nil, fmt.Errorf("non-regular file: %s", path)
-	}
 	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NONBLOCK, 0)
 	if err != nil {
 		return nil, err
@@ -519,7 +518,38 @@ func readRegularFileLimited(path string, maxBytes int64) ([]byte, error) {
 	if int64(len(data)) > maxBytes {
 		return nil, fmt.Errorf("file exceeds %d bytes", maxBytes)
 	}
+	afterInfo, err := os.Stat(path)
+	if err != nil {
+		return nil, err
+	}
+	if !os.SameFile(fi, afterInfo) {
+		return nil, fmt.Errorf("file replaced while reading: %s", path)
+	}
 	return data, nil
+}
+
+func canonicalJSONHash(raw []byte) string {
+	var v any
+	if err := json.Unmarshal(raw, &v); err != nil {
+		return ""
+	}
+	canon, err := json.Marshal(v)
+	if err != nil {
+		return ""
+	}
+	sum := sha256.Sum256(canon)
+	return hex.EncodeToString(sum[:])
+}
+
+func normalizeDirPath(dir string) string {
+	d := strings.TrimSpace(dir)
+	if d == "" {
+		return ""
+	}
+	if abs, err := filepath.Abs(d); err == nil {
+		return filepath.Clean(abs)
+	}
+	return filepath.Clean(d)
 }
 
 func jsonBytesEqual(a, b []byte) bool {
@@ -531,6 +561,29 @@ func jsonBytesEqual(a, b []byte) bool {
 		return false
 	}
 	return reflect.DeepEqual(va, vb)
+}
+
+// verifyRefreshDiskUnchanged ensures the on-disk auth file still matches either
+// the physical JSON hash captured at auth.parse time (fresh file before first
+// refresh persistence) or req.StorageJSON (after CPA persisted merged metadata).
+func (a *application) verifyRefreshDiskUnchanged(authID string, attrs map[string]string, storageJSON []byte) (string, error) {
+	authPath := a.resolveAuthFilePath(authID, attrs)
+	if authPath == "" {
+		return "", nil
+	}
+	diskRaw, err := readRegularFileLimited(authPath, 1<<20)
+	if err != nil {
+		return "", fmt.Errorf("auth file on disk is unavailable or changed during refresh")
+	}
+	diskHash := canonicalJSONHash(diskRaw)
+	parsedHash := ""
+	if attrs != nil {
+		parsedHash = strings.TrimSpace(attrs["raw_json_sha256"])
+	}
+	if (parsedHash != "" && diskHash != "" && diskHash == parsedHash) || jsonBytesEqual(diskRaw, storageJSON) {
+		return diskHash, nil
+	}
+	return "", fmt.Errorf("auth file on disk changed during refresh")
 }
 
 // readAuthJSON safely reads a listed auth entry's JSON without blocking on FIFOs
@@ -631,6 +684,16 @@ func (a *application) handleAuthRefresh(raw []byte) []byte {
 	defer cancel()
 
 	snap, err := client.GetAccount(ctx, apiKey)
+	// Validate on-disk file BEFORE committing either an error or a snapshot to
+	// the tracker so a deleted/rotated/edited file never mutates pool state.
+	diskHash, diskErr := a.verifyRefreshDiskUnchanged(req.AuthID, req.Attributes, req.StorageJSON)
+	if diskErr != nil {
+		return errorEnvelope(&pluginabi.Error{
+			Code:       pluginabi.ErrorCodeRequestScoped,
+			Message:    diskErr.Error(),
+			HTTPStatus: http.StatusConflict,
+		})
+	}
 	if err != nil {
 		var apiErr *juice.APIError
 		if errors.As(err, &apiErr) {
@@ -646,26 +709,6 @@ func (a *application) handleAuthRefresh(raw []byte) []byte {
 			HTTPStatus: http.StatusConflict,
 		})
 	}
-	// Guard against any on-disk edit, rotation, deletion, or unreadable/non-regular
-	// file before CPA's watcher updates in-memory state: fail closed so refresh
-	// never overwrites newer on-disk settings (e.g. excluded_models) or keys.
-	if authPath := a.resolveAuthFilePath(req.AuthID, req.Attributes); authPath != "" {
-		diskRaw, err := readRegularFileLimited(authPath, 1<<20)
-		if err != nil {
-			return errorEnvelope(&pluginabi.Error{
-				Code:       pluginabi.ErrorCodeRequestScoped,
-				Message:    "auth file on disk is unavailable or changed during refresh",
-				HTTPStatus: http.StatusConflict,
-			})
-		}
-		if !jsonBytesEqual(diskRaw, req.StorageJSON) {
-			return errorEnvelope(&pluginabi.Error{
-				Code:       pluginabi.ErrorCodeRequestScoped,
-				Message:    "auth file on disk changed during refresh",
-				HTTPStatus: http.StatusConflict,
-			})
-		}
-	}
 	// Clone req.Metadata first so CPA runtime fields (e.g. request_retry, prefix,
 	// excluded_models) are preserved across CPA's three-way metadata merge.
 	meta := make(map[string]any, len(req.Metadata)+6)
@@ -678,13 +721,16 @@ func (a *application) handleAuthRefresh(raw []byte) []byte {
 	meta["designs_left"] = st.DesignsLeft
 	meta["active_jobs"] = st.ActiveJobs
 	meta["enabled"] = st.Enabled
-	attrs := make(map[string]string, len(req.Attributes)+3)
+	attrs := make(map[string]string, len(req.Attributes)+4)
 	for k, v := range req.Attributes {
 		attrs[k] = v
 	}
 	attrs["key_prefix"] = st.KeyPrefix
 	attrs["api_key"] = fp
 	attrs["auth_kind"] = "oauth"
+	if diskHash != "" {
+		attrs["raw_json_sha256"] = diskHash
+	}
 	return okEnvelope(pluginapi.AuthRefreshResponse{
 		Auth: pluginapi.AuthData{
 			Provider:         juice.ProviderID,
@@ -1605,14 +1651,14 @@ func (a *application) handleAddAccount(baseCtx context.Context, body []byte) []b
 		}
 	}
 
-	if cachedDir != "" && liveAuthDir != "" && filepath.Clean(cachedDir) != filepath.Clean(liveAuthDir) {
+	if cachedDir != "" && liveAuthDir != "" && normalizeDirPath(cachedDir) != normalizeDirPath(liveAuthDir) {
 		return mgmtJSON(http.StatusConflict, map[string]string{
 			"error": "CPA auth directory transition in progress; retry",
 		})
 	}
-	authDir := cachedDir
+	authDir := normalizeDirPath(cachedDir)
 	if authDir == "" {
-		authDir = liveAuthDir
+		authDir = normalizeDirPath(liveAuthDir)
 	}
 	if authDir == "" {
 		return mgmtJSON(http.StatusServiceUnavailable, map[string]string{
@@ -1682,7 +1728,7 @@ func (a *application) handleAddAccount(baseCtx context.Context, body []byte) []b
 	if err := a.host(pluginabi.MethodHostAuthList, struct{}{}, &prePublishList); err == nil {
 		for _, f := range prePublishList.Files {
 			if p := strings.TrimSpace(f.Path); p != "" {
-				if filepath.Clean(filepath.Dir(p)) != filepath.Clean(authDir) {
+				if normalizeDirPath(filepath.Dir(p)) != authDir {
 					return mgmtJSON(http.StatusConflict, map[string]string{"error": "CPA auth directory changed while saving account; retry"})
 				}
 				break
@@ -1698,7 +1744,7 @@ func (a *application) handleAddAccount(baseCtx context.Context, body []byte) []b
 		a.mu.RUnlock()
 		return mgmtJSON(http.StatusConflict, map[string]string{"error": "plugin configuration changed while saving account; retry"})
 	}
-	if a.cachedAuthDir != "" && filepath.Clean(a.cachedAuthDir) != filepath.Clean(authDir) {
+	if a.cachedAuthDir != "" && normalizeDirPath(a.cachedAuthDir) != authDir {
 		a.mu.RUnlock()
 		return mgmtJSON(http.StatusConflict, map[string]string{"error": "CPA auth directory changed while saving account; retry"})
 	}
