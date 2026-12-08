@@ -143,27 +143,38 @@ func ParseStoredAuth(raw []byte) (StoredAuth, bool, error) {
 	if apiKeyAliases > 1 {
 		return StoredAuth{}, true, errors.New("juice auth JSON must not contain duplicate api_key fields")
 	}
-	// Decode fields explicitly so ignored proxy aliases/case variants (e.g.
-	// PROXY_URL: 42 or proxy-url: 42 when canonical proxy_url is present) cannot
-	// fail validation.
-	var base struct {
-		Type     string `json:"type"`
-		APIKey   string `json:"api_key"`
-		Label    string `json:"label,omitempty"`
-		Disabled bool   `json:"disabled,omitempty"`
+	// Decode and validate api_key independently first so subsequent field errors
+	// (malformed label, disabled, or proxy_url) still preserve the validated key
+	// for fingerprint-scoped duplicate/proxy scans.
+	rawAPIKey, hasAPIKey := envelope["api_key"]
+	if !hasAPIKey {
+		return StoredAuth{}, true, errors.New("api_key is required")
 	}
-	if err := json.Unmarshal(raw, &base); err != nil {
-		return StoredAuth{}, true, fmt.Errorf("invalid juice auth JSON: %w", err)
+	var rawKeyStr string
+	if err := json.Unmarshal(rawAPIKey, &rawKeyStr); err != nil {
+		return StoredAuth{}, true, fmt.Errorf("invalid api_key in juice auth JSON: %w", err)
 	}
-	key, err := ValidateAPIKey(base.APIKey)
+	key, err := ValidateAPIKey(rawKeyStr)
 	if err != nil {
 		return StoredAuth{}, true, err
 	}
 	partial := StoredAuth{
-		Type:     ProviderID,
-		APIKey:   key,
-		Label:    strings.TrimSpace(base.Label),
-		Disabled: base.Disabled,
+		Type:   ProviderID,
+		APIKey: key,
+	}
+	if rawLabel, hasLabel := envelope["label"]; hasLabel && string(bytes.TrimSpace(rawLabel)) != "null" {
+		var labelStr string
+		if err := json.Unmarshal(rawLabel, &labelStr); err != nil {
+			return partial, true, fmt.Errorf("invalid label in juice auth JSON: %w", err)
+		}
+		partial.Label = strings.TrimSpace(labelStr)
+	}
+	if rawDisabled, hasDisabled := envelope["disabled"]; hasDisabled && string(bytes.TrimSpace(rawDisabled)) != "null" {
+		var disabledVal bool
+		if err := json.Unmarshal(rawDisabled, &disabledVal); err != nil {
+			return partial, true, fmt.Errorf("invalid disabled flag in juice auth JSON: %w", err)
+		}
+		partial.Disabled = disabledVal
 	}
 	var rawProxy string
 	if rawVal, hasCanonicalProxy := envelope["proxy_url"]; hasCanonicalProxy {

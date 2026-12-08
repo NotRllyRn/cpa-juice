@@ -839,7 +839,7 @@ func (a *application) handleAuthRefresh(raw []byte) []byte {
 	needsAdopt := false
 	wasPending := false
 	if a.host != nil {
-		preStatus := a.inspectCommittedKey(req.AuthID, fp)
+		preStatus, liveProxy := a.inspectCommittedKeyWithProxy(req.AuthID, fp)
 		if !matched {
 			if preStatus == committedAuthActive {
 				needsAdopt = true
@@ -850,8 +850,16 @@ func (a *application) handleAuthRefresh(raw []byte) []byte {
 					HTTPStatus: http.StatusConflict,
 				})
 			}
+			if strings.TrimSpace(liveProxy) != strings.TrimSpace(proxyURL) {
+				return errorEnvelope(&pluginabi.Error{
+					Code:       pluginabi.ErrorCodeRequestScoped,
+					Message:    "auth refresh superseded by proxy or configuration change; retry",
+					HTTPStatus: http.StatusConflict,
+				})
+			}
 		} else if preStatus == committedAuthNotFound && a.tracker.IsPendingRegistration(req.AuthID, a.now()) {
-			if _, okDisk := a.verifyPendingDiskFile(req.AuthID, fp); !okDisk {
+			diskProxy, okDisk := a.verifyPendingDiskFile(req.AuthID, fp)
+			if !okDisk || strings.TrimSpace(diskProxy) != strings.TrimSpace(proxyURL) {
 				return errorEnvelope(&pluginabi.Error{
 					Code:       pluginabi.ErrorCodeRequestScoped,
 					Message:    "auth refresh superseded by newer or deleted credential",
@@ -863,6 +871,12 @@ func (a *application) handleAuthRefresh(raw []byte) []byte {
 			return errorEnvelope(&pluginabi.Error{
 				Code:       pluginabi.ErrorCodeRequestScoped,
 				Message:    "auth refresh superseded by newer or deleted credential",
+				HTTPStatus: http.StatusConflict,
+			})
+		} else if strings.TrimSpace(liveProxy) != strings.TrimSpace(proxyURL) {
+			return errorEnvelope(&pluginabi.Error{
+				Code:       pluginabi.ErrorCodeRequestScoped,
+				Message:    "auth refresh superseded by proxy or configuration change; retry",
 				HTTPStatus: http.StatusConflict,
 			})
 		}
@@ -878,7 +892,7 @@ func (a *application) handleAuthRefresh(raw []byte) []byte {
 		})
 	}
 	baseHostProxy := req.Host.ProxyURL
-	if midSnap.hostGen != preSnap.hostGen || (!midSnap.awaiting && strings.TrimSpace(midSnap.cachedProxy) != "" && strings.TrimSpace(baseHostProxy) == "") {
+	if midSnap.hostGen != preSnap.hostGen {
 		baseHostProxy = midSnap.cachedProxy
 	}
 	cfg = midSnap.cfg
@@ -920,9 +934,9 @@ func (a *application) handleAuthRefresh(raw []byte) []byte {
 			}
 		}
 		postSnap := a.operationalHostSnapshotFull()
-		if trackInPool && (!postSnap.operational || postSnap.cfg.BaseURL != cfg.BaseURL ||
+		if !postSnap.operational || postSnap.cfg.BaseURL != cfg.BaseURL ||
 			(postSnap.awaiting && (!midSnap.awaiting || postSnap.epoch != midSnap.epoch)) ||
-			a.effectivePostProxy(postSnap.cfg, postProxy, baseHostProxy, postSnap.cachedProxy, midSnap.hostGen, postSnap.hostGen) != usedProxy) {
+			a.effectivePostProxy(postSnap.cfg, postProxy, baseHostProxy, postSnap.cachedProxy, midSnap.hostGen, postSnap.hostGen) != usedProxy {
 			return errorEnvelope(&pluginabi.Error{
 				Code:       pluginabi.ErrorCodeRequestScoped,
 				Message:    "auth refresh superseded by proxy or configuration change; retry",
@@ -1088,7 +1102,7 @@ func (a *application) handleModelsForAuth(raw []byte) []byte {
 			})
 		}
 		baseHostProxy := req.Host.ProxyURL
-		if midSnap.hostGen != preSnap.hostGen || (!midSnap.awaiting && strings.TrimSpace(midSnap.cachedProxy) != "" && strings.TrimSpace(baseHostProxy) == "") {
+		if midSnap.hostGen != preSnap.hostGen {
 			baseHostProxy = midSnap.cachedProxy
 		}
 		cfg = midSnap.cfg
@@ -1418,6 +1432,13 @@ func (a *application) handleExecutorExecute(raw []byte) []byte {
 			}
 			liveAuthProxy = committedProxy
 		}
+		if !a.isHostCallbackAlive(req.HostCallbackID) {
+			return &juice.APIError{
+				HTTPStatus: 499,
+				Code:       "CLIENT_DISCONNECTED",
+				Message:    "request canceled",
+			}
+		}
 		curCfg, curEpoch, curHostProxy, awaiting, reason, operational := a.operationalHostSnapshot()
 		if !operational || awaiting || (fence.Epoch != 0 && fence.Epoch != curEpoch) || curCfg.BaseURL != cfg.BaseURL {
 			if reason == "" {
@@ -1434,13 +1455,6 @@ func (a *application) handleExecutorExecute(raw []byte) []byte {
 				HTTPStatus: http.StatusServiceUnavailable,
 				Code:       "PLUGIN_DISABLED",
 				Message:    "cpa-juice proxy configuration changed; retry",
-			}
-		}
-		if !a.isHostCallbackAlive(req.HostCallbackID) {
-			return &juice.APIError{
-				HTTPStatus: 499,
-				Code:       "CLIENT_DISCONNECTED",
-				Message:    "request canceled",
 			}
 		}
 		return nil
@@ -1695,6 +1709,13 @@ func (a *application) handleExecutorExecuteStream(raw []byte) []byte {
 			}
 			liveAuthProxy = committedProxy
 		}
+		if !a.isHostCallbackAlive(req.HostCallbackID) {
+			return &juice.APIError{
+				HTTPStatus: 499,
+				Code:       "CLIENT_DISCONNECTED",
+				Message:    "request canceled",
+			}
+		}
 		curCfg, curEpoch, curHostProxy, awaiting, reason, operational := a.operationalHostSnapshot()
 		if !operational || awaiting || (fence.Epoch != 0 && fence.Epoch != curEpoch) || curCfg.BaseURL != cfg.BaseURL {
 			if reason == "" {
@@ -1711,13 +1732,6 @@ func (a *application) handleExecutorExecuteStream(raw []byte) []byte {
 				HTTPStatus: http.StatusServiceUnavailable,
 				Code:       "PLUGIN_DISABLED",
 				Message:    "cpa-juice proxy configuration changed; retry",
-			}
-		}
-		if !a.isHostCallbackAlive(req.HostCallbackID) {
-			return &juice.APIError{
-				HTTPStatus: 499,
-				Code:       "CLIENT_DISCONNECTED",
-				Message:    "request canceled",
 			}
 		}
 		return nil
@@ -1999,7 +2013,7 @@ func (a *application) handleQuotaFetch(raw []byte) []byte {
 		})
 	}
 	baseHostProxy := req.Host.ProxyURL
-	if midSnap.hostGen != preSnap.hostGen || (!midSnap.awaiting && strings.TrimSpace(midSnap.cachedProxy) != "" && strings.TrimSpace(baseHostProxy) == "") {
+	if midSnap.hostGen != preSnap.hostGen {
 		baseHostProxy = midSnap.cachedProxy
 	}
 	cfg = midSnap.cfg
@@ -2051,9 +2065,9 @@ func (a *application) handleQuotaFetch(raw []byte) []byte {
 			}
 		}
 		postSnap := a.operationalHostSnapshotFull()
-		if trackInPool && (!postSnap.operational || postSnap.cfg.BaseURL != cfg.BaseURL ||
+		if !postSnap.operational || postSnap.cfg.BaseURL != cfg.BaseURL ||
 			(postSnap.awaiting && (!midSnap.awaiting || postSnap.epoch != midSnap.epoch)) ||
-			a.effectivePostProxy(postSnap.cfg, postProxy, baseHostProxy, postSnap.cachedProxy, midSnap.hostGen, postSnap.hostGen) != usedProxy) {
+			a.effectivePostProxy(postSnap.cfg, postProxy, baseHostProxy, postSnap.cachedProxy, midSnap.hostGen, postSnap.hostGen) != usedProxy {
 			return errorEnvelope(&pluginabi.Error{
 				Code:       pluginabi.ErrorCodeRequestScoped,
 				Message:    "quota fetch superseded by configuration or credential change; retry",
@@ -2201,7 +2215,7 @@ func (a *application) handleQuotaReset(raw []byte) []byte {
 		})
 	}
 	baseHostProxy := req.Host.ProxyURL
-	if midSnap.hostGen != preSnap.hostGen || (!midSnap.awaiting && strings.TrimSpace(midSnap.cachedProxy) != "" && strings.TrimSpace(baseHostProxy) == "") {
+	if midSnap.hostGen != preSnap.hostGen {
 		baseHostProxy = midSnap.cachedProxy
 	}
 	cfg = midSnap.cfg
@@ -2397,6 +2411,13 @@ func (a *application) handleAddAccount(baseCtx context.Context, hostCallbackID s
 		}
 	}
 
+	reqCtx, reqCancel := context.WithCancel(baseCtx)
+	defer reqCancel()
+	stopWatcher := a.startDisconnectWatcher(reqCtx, reqCancel, hostCallbackID)
+	defer stopWatcher()
+	if reqCtx.Err() != nil || !a.isHostCallbackAlive(hostCallbackID) {
+		return mgmtJSON(499, map[string]string{"error": "request canceled"})
+	}
 	midSnap := a.operationalHostSnapshotFull()
 	if !midSnap.operational {
 		return mgmtJSON(http.StatusServiceUnavailable, map[string]string{"error": midSnap.reason})
@@ -2415,13 +2436,6 @@ func (a *application) handleAddAccount(baseCtx context.Context, hostCallbackID s
 	client, err := juice.NewClientWithProxy(cfg.BaseURL, usedVerifyProxy)
 	if err != nil {
 		return mgmtJSON(http.StatusBadRequest, map[string]string{"error": err.Error()})
-	}
-	reqCtx, reqCancel := context.WithCancel(baseCtx)
-	defer reqCancel()
-	stopWatcher := a.startDisconnectWatcher(reqCtx, reqCancel, hostCallbackID)
-	defer stopWatcher()
-	if reqCtx.Err() != nil || !a.isHostCallbackAlive(hostCallbackID) {
-		return mgmtJSON(499, map[string]string{"error": "request canceled"})
 	}
 	ctx, cancel := context.WithTimeout(reqCtx, 20*time.Second)
 	defer cancel()
@@ -2619,6 +2633,7 @@ func (a *application) handleAddAccount(baseCtx context.Context, hostCallbackID s
 	// replace=false or os.Rename (atomic replace) for replace=true.
 	candidatePath := filepath.Join(authDir, fileName)
 	var initialTargetInfo os.FileInfo
+	var initialTargetHash [32]byte
 	initialTargetExisted := false
 	if input.Replace {
 		info, err := os.Lstat(candidatePath)
@@ -2631,8 +2646,18 @@ func (a *application) handleAddAccount(baseCtx context.Context, hostCallbackID s
 					"error": fmt.Sprintf("refusing to replace non-regular target %s", fileName),
 				})
 			}
+			initialRaw, rErr := readRegularFileLimited(candidatePath, 1<<20)
+			if rErr != nil {
+				return mgmtJSON(http.StatusConflict, map[string]string{"error": "existing target auth file changed while saving account; retry"})
+			}
+			afterInfo, afterErr := os.Lstat(candidatePath)
+			if afterErr != nil || !afterInfo.Mode().IsRegular() || !os.SameFile(info, afterInfo) ||
+				afterInfo.Size() != info.Size() || !afterInfo.ModTime().Equal(info.ModTime()) {
+				return mgmtJSON(http.StatusConflict, map[string]string{"error": "existing target auth file changed while saving account; retry"})
+			}
 			initialTargetExisted = true
-			initialTargetInfo = info
+			initialTargetInfo = afterInfo
+			initialTargetHash = sha256.Sum256(initialRaw)
 		}
 	}
 	tmpFile, err := os.CreateTemp(authDir, ".juice-tmp-*")
@@ -2741,7 +2766,8 @@ func (a *application) handleAddAccount(baseCtx context.Context, hostCallbackID s
 		// os.Rename cannot clobber a concurrent replacement with a different key
 		// or overwrite a concurrent same-key upload's disabled/proxy/metadata.
 		preInfo, lErr := os.Lstat(candidatePath)
-		if lErr != nil || !preInfo.Mode().IsRegular() || !os.SameFile(initialTargetInfo, preInfo) {
+		if lErr != nil || !preInfo.Mode().IsRegular() || !os.SameFile(initialTargetInfo, preInfo) ||
+			preInfo.Size() != initialTargetInfo.Size() || !preInfo.ModTime().Equal(initialTargetInfo.ModTime()) {
 			a.mu.RUnlock()
 			return mgmtJSON(http.StatusConflict, map[string]string{"error": "target auth file changed while saving account; retry"})
 		}
@@ -2751,7 +2777,9 @@ func (a *application) handleAddAccount(baseCtx context.Context, hostCallbackID s
 			return mgmtJSON(http.StatusConflict, map[string]string{"error": "target auth file changed while saving account; retry"})
 		}
 		postInfo, postLErr := os.Lstat(candidatePath)
-		if postLErr != nil || !postInfo.Mode().IsRegular() || !os.SameFile(initialTargetInfo, postInfo) {
+		if postLErr != nil || !postInfo.Mode().IsRegular() || !os.SameFile(initialTargetInfo, postInfo) ||
+			postInfo.Size() != initialTargetInfo.Size() || !postInfo.ModTime().Equal(initialTargetInfo.ModTime()) ||
+			sha256.Sum256(rawDisk) != initialTargetHash {
 			a.mu.RUnlock()
 			return mgmtJSON(http.StatusConflict, map[string]string{"error": "target auth file changed while saving account; retry"})
 		}
