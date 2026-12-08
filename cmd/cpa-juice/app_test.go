@@ -1551,4 +1551,32 @@ func TestRound17PlaygroundSlotMidPostDebitDupNullLegacyProxyAndRollbackResume(t 
 	if tr.TryReserve("amb.json", "rAmb2", fAmb, now.Add(2*time.Second)) {
 		t.Fatal("MarkNeedsReconcile did not block admission after ambiguous create")
 	}
+
+	// 8. Round 24 regressions:
+	// - Repeated 401 in stale-fence branch still advances watermark so delayed enabled snapshot cannot reopen revoked key.
+	_, fR1, _ := tr.BeginObservation("rep401.json", "fp-r401", now)
+	_, fR2, _ := tr.BeginObservation("rep401.json", "fp-r401", now.Add(time.Second))
+	tr.RecordAPIError("rep401.json", "fp-r401", &juice.APIError{HTTPStatus: 401, Code: "UNAUTHORIZED", WireCode: "UNAUTHORIZED"}, fR2, now.Add(2*time.Second))
+	_, fDelayedOK, _ := tr.BeginObservation("rep401.json", "fp-r401", now.Add(3*time.Second))
+	// Older create fR1 returns 401 at t+4s (stale fence < t+2s, state already unauthorized) -> watermark must advance to t+4s!
+	tr.RecordAPIError("rep401.json", "fp-r401", &juice.APIError{HTTPStatus: 401, Code: "UNAUTHORIZED", WireCode: "UNAUTHORIZED"}, fR1, now.Add(4*time.Second))
+	if _, accepted := tr.RecordAccount("rep401.json", "rep401", "ms_live_r...", "fp-r401", juice.AccountSnapshot{
+		Enabled: true, ActiveJobs: 0, Limits: juice.AccountLimits{MaxActiveJobs: &max2},
+		Credits: juice.AccountCredits{AvailableUSD: 3.0, BalanceUSD: 3.0, EstimatedPerDesignUSD: 0.6, DesignsLeft: 5},
+	}, fDelayedOK, now.Add(5*time.Second)); accepted {
+		t.Fatal("delayed enabled snapshot reopened revoked key after repeated 401")
+	}
+	// - Pre-prune credVersion=1 fence must NOT block a recreated credVersion=1 auth via MarkNeedsReconcile.
+	_, fOldV1, _ := tr.BeginObservation("reborn.json", "fp-v1", now)
+	invRB, seqRB, _ := tr.BeginInventorySnapshot()
+	tr.Prune(map[string]struct{}{}, invRB, seqRB, now.Add(time.Second))
+	_, fNewV1 := tr.RecordAuthoritativeKey("reborn.json", "fp-v1-new", now.Add(2*time.Second))
+	tr.RecordAccount("reborn.json", "reborn", "ms_live_rb...", "fp-v1-new", juice.AccountSnapshot{
+		Enabled: true, ActiveJobs: 0, Limits: juice.AccountLimits{MaxActiveJobs: &max2},
+		Credits: juice.AccountCredits{AvailableUSD: 3.0, BalanceUSD: 3.0, EstimatedPerDesignUSD: 0.6, DesignsLeft: 5},
+	}, fNewV1, now.Add(2*time.Second))
+	tr.MarkNeedsReconcile("reborn.json", fOldV1, now.Add(3*time.Second))
+	if !tr.TryReserve("reborn.json", "rNew", fNewV1, now.Add(3*time.Second)) {
+		t.Fatal("pre-prune MarkNeedsReconcile blocked recreated auth")
+	}
 }

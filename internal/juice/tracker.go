@@ -532,10 +532,12 @@ func (t *Tracker) RecordAPIError(authID, fingerprint string, apiErr *APIError, f
 		isActionable := (apiErr.HTTPStatus == 402 && apiErr.WireCode == "INSUFFICIENT_FUNDS") ||
 			(apiErr.HTTPStatus == 401 && apiErr.WireCode == "UNAUTHORIZED") ||
 			(apiErr.HTTPStatus == 403 && apiErr.WireCode == "PLATFORM_ACCESS_DISABLED")
-		if isActionable && rec.state.State != StateUnauthorized && rec.state.State != StateDisabled {
-			rec.needsReconcile = true
+		if isActionable {
 			if now.After(rec.watermark) {
 				rec.watermark = now
+			}
+			if rec.state.State != StateUnauthorized && rec.state.State != StateDisabled {
+				rec.needsReconcile = true
 			}
 		}
 		return
@@ -679,6 +681,9 @@ func (t *Tracker) MarkNeedsReconcile(authID string, fence WriteFence, now time.T
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	if fence.Epoch != 0 && fence.Epoch != t.epoch {
+		return
+	}
+	if t.isFencedByPruneLocked(authID, fence) {
 		return
 	}
 	rec, ok := t.accounts[authID]

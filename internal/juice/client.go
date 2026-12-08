@@ -781,13 +781,23 @@ func (c *Client) CancelGeneration(ctx context.Context, apiKey, id string) error 
 	return c.doJSON(ctx, http.MethodPost, "/v1/generations/"+url.PathEscape(id)+"/cancel", apiKey, "", nil, nil)
 }
 
-func (c *Client) CancelBestEffort(apiKey, id string) {
+// CancelBestEffort attempts to cancel an in-flight generation and reports
+// whether Juice confirmed the job is no longer running (2xx, 404, or 409).
+func (c *Client) CancelBestEffort(apiKey, id string) bool {
 	if id == "" || apiKey == "" || !generationIDPattern.MatchString(id) {
-		return
+		return false
 	}
 	cancelCtx, cancel := context.WithTimeout(context.Background(), cancelHTTPTimeout)
 	defer cancel()
-	_ = c.CancelGeneration(cancelCtx, apiKey, id)
+	err := c.CancelGeneration(cancelCtx, apiKey, id)
+	if err == nil {
+		return true
+	}
+	var apiErr *APIError
+	if errors.As(err, &apiErr) && (apiErr.HTTPStatus == http.StatusNotFound || apiErr.HTTPStatus == http.StatusConflict) {
+		return true
+	}
+	return false
 }
 
 func (c *Client) WaitForGeneration(
@@ -810,6 +820,12 @@ func (c *Client) WaitForGeneration(
 	}
 	current := gen
 	consecutiveTransient := 0
+	cancelAndWrap := func(cause error) error {
+		if !c.CancelBestEffort(apiKey, current.ID) {
+			return &UncertainJobStateError{Cause: cause}
+		}
+		return cause
+	}
 
 	for {
 		switch current.Status {
@@ -845,37 +861,33 @@ func (c *Client) WaitForGeneration(
 			}
 		case "pending", "processing":
 		default:
-			c.CancelBestEffort(apiKey, current.ID)
-			return current, &APIError{
+			return current, cancelAndWrap(&APIError{
 				HTTPStatus: http.StatusBadGateway,
 				Code:       "INVALID_UPSTREAM_RESPONSE",
 				Message:    "juice generation returned unknown status",
-			}
+			})
 		}
 
 		if time.Now().After(deadline) {
-			c.CancelBestEffort(apiKey, current.ID)
-			return current, &APIError{
+			return current, cancelAndWrap(&APIError{
 				HTTPStatus: http.StatusGatewayTimeout,
 				Code:       "GENERATION_TIMEOUT",
 				Message:    "timed out waiting for juice generation to complete",
-			}
+			})
 		}
 
 		timer := time.NewTimer(pollInterval)
 		select {
 		case <-ctx.Done():
 			timer.Stop()
-			c.CancelBestEffort(apiKey, current.ID)
-			return current, ctx.Err()
+			return current, cancelAndWrap(ctx.Err())
 		case <-timer.C:
 		}
 
 		if onPoll != nil {
 			onPoll()
 			if ctx.Err() != nil {
-				c.CancelBestEffort(apiKey, current.ID)
-				return current, ctx.Err()
+				return current, cancelAndWrap(ctx.Err())
 			}
 		}
 
@@ -884,8 +896,7 @@ func (c *Client) WaitForGeneration(
 		attemptCancel()
 		if err != nil {
 			if ctx.Err() != nil {
-				c.CancelBestEffort(apiKey, current.ID)
-				return current, ctx.Err()
+				return current, cancelAndWrap(ctx.Err())
 			}
 			// Retry per-attempt poll timeouts until the shared overall deadline expires.
 			if errors.Is(err, context.DeadlineExceeded) {
@@ -895,8 +906,7 @@ func (c *Client) WaitForGeneration(
 				consecutiveTransient++
 				continue
 			}
-			c.CancelBestEffort(apiKey, current.ID)
-			return current, err
+			return current, cancelAndWrap(err)
 		}
 		consecutiveTransient = 0
 		current = next

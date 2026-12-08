@@ -28,6 +28,26 @@ func (e *AmbiguousCreateError) Unwrap() error {
 	return e.Cause
 }
 
+// UncertainJobStateError marks a post-create error where best-effort cancellation
+// failed, so the generation may still be occupying an active job slot on Juice.
+type UncertainJobStateError struct {
+	Cause error
+}
+
+func (e *UncertainJobStateError) Error() string {
+	if e == nil || e.Cause == nil {
+		return "uncertain juice generation state after cancel failure"
+	}
+	return e.Cause.Error()
+}
+
+func (e *UncertainJobStateError) Unwrap() error {
+	if e == nil {
+		return nil
+	}
+	return e.Cause
+}
+
 // ClassifyInsufficientFunds is the single source of truth shared between Tracker
 // and error mapping for distinguishing temporarily held 402s from exhausted 402s.
 func ClassifyInsufficientFunds(details *ErrorDetails) (held bool, balanceUSD float64, inFlight int, estPerDesign float64) {

@@ -1112,6 +1112,10 @@ func (a *application) handleExecutorExecute(raw []byte) []byte {
 		if errors.As(err, &apiErr) {
 			a.tracker.RecordAPIError(req.AuthID, fp, apiErr, fence, a.now())
 		}
+		var uncertain *juice.UncertainJobStateError
+		if errors.As(err, &uncertain) {
+			a.tracker.MarkNeedsReconcile(req.AuthID, fence, a.now())
+		}
 		return errorEnvelope(juice.MapErrorToPluginError(err, cfg, true))
 	}
 
@@ -1370,7 +1374,9 @@ func (a *application) handleExecutorExecuteStream(raw []byte) []byte {
 
 		if err := a.emitStreamBounded(streamCtx, streamID, juice.BuildStreamRoleChunk(gen.ID, streamModel, created, includeUsage)); err != nil {
 			cancel()
-			client.CancelBestEffort(apiKey, gen.ID)
+			if !client.CancelBestEffort(apiKey, gen.ID) {
+				a.tracker.MarkNeedsReconcile(authID, fence, a.now())
+			}
 			a.closeStream(streamID, truncatedErr("stream closed before role frame"))
 			return
 		}
@@ -1389,6 +1395,10 @@ func (a *application) handleExecutorExecuteStream(raw []byte) []byte {
 			if errors.As(err, &apiErr) {
 				a.tracker.RecordAPIError(authID, fp, apiErr, fence, a.now())
 			}
+			var uncertain *juice.UncertainJobStateError
+			if errors.As(err, &uncertain) {
+				a.tracker.MarkNeedsReconcile(authID, fence, a.now())
+			}
 			detail := juice.MapErrorToPluginError(err, cfg, true)
 			if detail != nil {
 				detail.Code = pluginabi.ErrorCodeStreamTruncated
@@ -1402,6 +1412,10 @@ func (a *application) handleExecutorExecuteStream(raw []byte) []byte {
 			var apiErr *juice.APIError
 			if errors.As(err, &apiErr) {
 				a.tracker.RecordAPIError(authID, fp, apiErr, fence, a.now())
+			}
+			var uncertain *juice.UncertainJobStateError
+			if errors.As(err, &uncertain) {
+				a.tracker.MarkNeedsReconcile(authID, fence, a.now())
 			}
 			detail := juice.MapErrorToPluginError(err, cfg, true)
 			if detail != nil {
