@@ -57,6 +57,7 @@ type accountRecord struct {
 	serverCooldownUntil      time.Time
 	pendingRegistrationUntil time.Time // grace window after handleAddAccount before CPA watcher ingests file
 	needsReconcile           bool      // true after ambiguous create/snapshot overlap until a fresh RecordAccount arrives
+	prunedPending            bool      // removed/disabled in CPA while an in-flight reservation finishes; excluded from Summary
 	reservations             map[string]*reservationEntry
 }
 
@@ -832,6 +833,26 @@ func (t *Tracker) ReleaseReservation(authID, resID string, fence WriteFence, fin
 			}
 		}
 	}
+	if rec.prunedPending && t.activeReservationsForVersionLocked(rec) == 0 {
+		t.pruneSeq++
+		if t.tombstones == nil {
+			t.tombstones = make(map[string]uint64)
+		}
+		delete(t.accounts, authID)
+		t.tombstones[authID] = t.pruneSeq
+	}
+}
+
+// IsPendingRegistration reports whether authID is within its post-add grace
+// window awaiting CPA watcher ingestion.
+func (t *Tracker) IsPendingRegistration(authID string, now time.Time) bool {
+	t.mu.RLock()
+	defer t.mu.RUnlock()
+	rec, ok := t.accounts[authID]
+	if !ok {
+		return false
+	}
+	return !rec.pendingRegistrationUntil.IsZero() && now.Before(rec.pendingRegistrationUntil)
 }
 
 func (t *Tracker) MarkUnknown(authID string, fence WriteFence) {
@@ -915,9 +936,11 @@ func (t *Tracker) Prune(knownIDs map[string]struct{}, expectedInventoryVersion, 
 	for id, rec := range t.accounts {
 		if _, ok := knownIDs[id]; ok {
 			rec.pendingRegistrationUntil = time.Time{}
+			rec.prunedPending = false
 			continue
 		}
 		if t.activeReservationsForVersionLocked(rec) > 0 {
+			rec.prunedPending = true
 			continue
 		}
 		if !rec.pendingRegistrationUntil.IsZero() && now.Before(rec.pendingRegistrationUntil) {
@@ -1243,10 +1266,12 @@ func (t *Tracker) Summary(now time.Time) PoolSummary {
 	summary := PoolSummary{
 		RoutingStrategy: t.cfg.RoutingStrategy,
 		ConfigError:     t.configError,
-		TotalAccounts:   len(t.accounts),
 		Accounts:        make([]AccountState, 0, len(t.accounts)),
 	}
 	for _, rec := range t.accounts {
+		if rec.prunedPending {
+			continue
+		}
 		cp := t.effectiveStateLocked(rec, now)
 		summary.Accounts = append(summary.Accounts, cp)
 		if cp.State != StateDisabled && cp.State != StateUnauthorized && cp.State != StateUnknown {
@@ -1265,6 +1290,7 @@ func (t *Tracker) Summary(now time.Time) PoolSummary {
 			summary.ExhaustedAccounts++
 		}
 	}
+	summary.TotalAccounts = len(summary.Accounts)
 	sort.Slice(summary.Accounts, func(i, j int) bool {
 		return summary.Accounts[i].AuthID < summary.Accounts[j].AuthID
 	})

@@ -177,14 +177,20 @@ func (a *application) configure(raw []byte, reconfigure bool) {
 		return
 	}
 
+	prevTTL := a.cfg.QuotaCacheTTL()
+	prevValid := a.hasValidConfig
+	prevEnabled := a.cfg.Enabled
+
 	a.cfg = cfg
 	a.configErr = ""
 	a.hasValidConfig = true
 	a.stopping = false
 	a.tracker.UpdateConfig(cfg, "")
-	select {
-	case a.reconcilerWake <- struct{}{}:
-	default:
+	if !prevValid || (cfg.Enabled && !prevEnabled) || cfg.QuotaCacheTTL() != prevTTL {
+		select {
+		case a.reconcilerWake <- struct{}{}:
+		default:
+		}
 	}
 	if a.ctx == nil || a.ctx.Err() != nil {
 		a.ctx, a.cancel = context.WithCancel(context.Background())
@@ -856,26 +862,40 @@ func (a *application) handleModelsForAuth(raw []byte) []byte {
 	if apiKey, proxyURL, err := juice.ExtractAPIKey(req.StorageJSON); err == nil {
 		fp := juice.KeyFingerprint(apiKey)
 		prefix := juice.SanitizeKeyPrefix(apiKey)
-		cfg, fence, matched := a.tracker.BeginObservation(req.AuthID, fp, a.now())
-		rotated := false
-		if !matched && a.verifyCommittedKey(req.AuthID, fp) {
-			if adoptedCfg, adoptedFence, adopted := a.tracker.AdoptVerifiedKey(req.AuthID, fp, fence, a.now()); adopted {
-				cfg = adoptedCfg
-				fence = adoptedFence
-				matched = true
-				rotated = true
-			}
-		}
+		cfg, fence, matched, exists := a.tracker.PeekObservationWithExists(req.AuthID, fp, a.now())
+		status := a.inspectCommittedKey(req.AuthID, fp)
+		canTrack := status == committedAuthActive ||
+			(a.host == nil) ||
+			(status == committedAuthNotFound && exists && a.tracker.IsPendingRegistration(req.AuthID, a.now()))
+		needsAdopt := !matched || !exists
 		if client, err := a.newClient(cfg, proxyURL, req.Host.ProxyURL, true); err == nil {
 			ctx, cancel := context.WithTimeout(baseCtx, 10*time.Second)
 			defer cancel()
-			if matched && (rotated || a.tracker.ShouldRefresh(req.AuthID, a.now())) {
-				if snap, err := client.GetAccount(ctx, apiKey); err == nil {
-					_, _ = a.tracker.RecordAccount(req.AuthID, "", prefix, fp, snap, fence, a.now())
-				} else {
-					var apiErr *juice.APIError
-					if errors.As(err, &apiErr) {
-						a.tracker.RecordAPIError(req.AuthID, fp, apiErr, fence, a.now())
+			if canTrack && (needsAdopt || a.tracker.ShouldRefresh(req.AuthID, a.now())) {
+				snap, accErr := client.GetAccount(ctx, apiKey)
+				postStatus := a.inspectCommittedKey(req.AuthID, fp)
+				stillTrack := postStatus == committedAuthActive ||
+					(a.host == nil) ||
+					(postStatus == committedAuthNotFound && a.tracker.IsPendingRegistration(req.AuthID, a.now()))
+				if stillTrack {
+					if needsAdopt {
+						obsStartedAt := fence.StartedAt
+						if _, adoptedFence, adopted := a.tracker.AdoptVerifiedKey(req.AuthID, fp, fence, a.now()); adopted {
+							adoptedFence.StartedAt = obsStartedAt
+							fence = adoptedFence
+						} else {
+							stillTrack = false
+						}
+					}
+					if stillTrack {
+						if accErr == nil {
+							_, _ = a.tracker.RecordAccount(req.AuthID, "", prefix, fp, snap, fence, a.now())
+						} else {
+							var apiErr *juice.APIError
+							if errors.As(accErr, &apiErr) {
+								a.tracker.RecordAPIError(req.AuthID, fp, apiErr, fence, a.now())
+							}
+						}
 					}
 				}
 			}
@@ -1529,6 +1549,8 @@ func (a *application) handleQuotaFetch(raw []byte) []byte {
 	prefix := juice.SanitizeKeyPrefix(apiKey)
 	// Capture the tracker fence BEFORE inspecting CPA's committed store so a
 	// concurrent key rotation cannot be undone by a paused verification.
+	// Defer AdoptVerifiedKey until after GetAccount + post-check so a mid-fetch
+	// disable or delete never leaves a provisional record in pool totals.
 	cfg, fence, matched, exists := a.tracker.PeekObservationWithExists(req.AuthID, fp, a.now())
 	status := a.inspectCommittedKey(req.AuthID, fp)
 	if status == committedAuthKeyMismatch {
@@ -1538,52 +1560,32 @@ func (a *application) handleQuotaFetch(raw []byte) []byte {
 			HTTPStatus: http.StatusConflict,
 		})
 	}
-	var trackInPool bool
+	var (
+		trackInPool bool
+		needsAdopt  bool
+	)
 	if status == committedAuthDisabled {
 		// Disabled CPA credential (whether untracked, tracked pre-reconciliation,
 		// or pruned/tombstoned): return live quota without mutating pool totals.
 		trackInPool = false
-	} else if !matched {
-		if status == committedAuthActive {
-			if adoptedCfg, adoptedFence, adopted := a.tracker.AdoptVerifiedKey(req.AuthID, fp, fence, a.now()); adopted {
-				cfg = adoptedCfg
-				fence = adoptedFence
-				trackInPool = true
-			} else {
-				return errorEnvelope(&pluginabi.Error{
-					Code:       pluginabi.ErrorCodeRequestScoped,
-					Message:    "quota fetch superseded by configuration or credential change; retry",
-					HTTPStatus: http.StatusConflict,
-				})
-			}
-		} else {
-			return errorEnvelope(&pluginabi.Error{
-				Code:       pluginabi.ErrorCodeRequestScoped,
-				Message:    "quota fetch superseded by configuration or credential change; retry",
-				HTTPStatus: http.StatusConflict,
-			})
-		}
-	} else if !exists {
+	} else if !matched || !exists {
 		if a.host != nil && status != committedAuthActive {
-			// Deleted or uncommitted credential: do not create a new pool record.
 			return errorEnvelope(&pluginabi.Error{
 				Code:       pluginabi.ErrorCodeRequestScoped,
 				Message:    "quota fetch superseded by configuration or credential change; retry",
 				HTTPStatus: http.StatusConflict,
 			})
 		}
-		if adoptedCfg, adoptedFence, adopted := a.tracker.AdoptVerifiedKey(req.AuthID, fp, fence, a.now()); adopted {
-			cfg = adoptedCfg
-			fence = adoptedFence
-			trackInPool = true
-		} else {
-			return errorEnvelope(&pluginabi.Error{
-				Code:       pluginabi.ErrorCodeRequestScoped,
-				Message:    "quota fetch superseded by configuration or credential change; retry",
-				HTTPStatus: http.StatusConflict,
-			})
-		}
+		trackInPool = true
+		needsAdopt = true
 	} else {
+		if a.host != nil && status != committedAuthActive && !a.tracker.IsPendingRegistration(req.AuthID, a.now()) {
+			return errorEnvelope(&pluginabi.Error{
+				Code:       pluginabi.ErrorCodeRequestScoped,
+				Message:    "quota fetch superseded by configuration or credential change; retry",
+				HTTPStatus: http.StatusConflict,
+			})
+		}
 		trackInPool = true
 	}
 
@@ -1601,18 +1603,32 @@ func (a *application) handleQuotaFetch(raw []byte) []byte {
 
 	snap, err := client.GetAccount(ctx, apiKey)
 	if trackInPool {
-		// Re-check disabled/key-rotation state after GetAccount so a credential
-		// disabled or rotated in flight never mutates pool totals.
+		// Re-check disabled/deleted/rotated state after GetAccount so a credential
+		// disabled, deleted, or rotated in flight never mutates pool totals.
 		postStatus := a.inspectCommittedKey(req.AuthID, fp)
 		if postStatus == committedAuthDisabled {
 			trackInPool = false
-		} else if postStatus == committedAuthKeyMismatch {
+		} else if a.host != nil && postStatus != committedAuthActive && !(postStatus == committedAuthNotFound && a.tracker.IsPendingRegistration(req.AuthID, a.now())) {
 			return errorEnvelope(&pluginabi.Error{
 				Code:       pluginabi.ErrorCodeRequestScoped,
 				Message:    "quota fetch superseded by configuration or credential change; retry",
 				HTTPStatus: http.StatusConflict,
 			})
 		}
+	}
+	if trackInPool && needsAdopt {
+		obsStartedAt := fence.StartedAt
+		adoptedCfg, adoptedFence, adopted := a.tracker.AdoptVerifiedKey(req.AuthID, fp, fence, a.now())
+		if !adopted {
+			return errorEnvelope(&pluginabi.Error{
+				Code:       pluginabi.ErrorCodeRequestScoped,
+				Message:    "quota fetch superseded by configuration or credential change; retry",
+				HTTPStatus: http.StatusConflict,
+			})
+		}
+		adoptedFence.StartedAt = obsStartedAt
+		cfg = adoptedCfg
+		fence = adoptedFence
 	}
 	if err != nil {
 		var apiErr *juice.APIError
@@ -1686,39 +1702,20 @@ func (a *application) handleQuotaReset(raw []byte) []byte {
 			Message: "refresh was superseded by newer account state; retry",
 		})
 	}
-	if !matched {
-		if status == committedAuthActive {
-			if adoptedCfg, adoptedFence, adopted := a.tracker.AdoptVerifiedKey(req.AuthID, fp, fence, a.now()); adopted {
-				cfg = adoptedCfg
-				fence = adoptedFence
-			} else {
-				return okEnvelope(pluginapi.QuotaResetResponse{
-					Success: false,
-					Message: "refresh was superseded by newer account state; retry",
-				})
-			}
-		} else {
-			return okEnvelope(pluginapi.QuotaResetResponse{
-				Success: false,
-				Message: "refresh was superseded by newer account state; retry",
-			})
-		}
-	} else if !exists {
+	needsAdopt := false
+	if !matched || !exists {
 		if a.host != nil && status != committedAuthActive {
 			return okEnvelope(pluginapi.QuotaResetResponse{
 				Success: false,
 				Message: "refresh was superseded by newer account state; retry",
 			})
 		}
-		if adoptedCfg, adoptedFence, adopted := a.tracker.AdoptVerifiedKey(req.AuthID, fp, fence, a.now()); adopted {
-			cfg = adoptedCfg
-			fence = adoptedFence
-		} else {
-			return okEnvelope(pluginapi.QuotaResetResponse{
-				Success: false,
-				Message: "refresh was superseded by newer account state; retry",
-			})
-		}
+		needsAdopt = true
+	} else if a.host != nil && status != committedAuthActive && !a.tracker.IsPendingRegistration(req.AuthID, a.now()) {
+		return okEnvelope(pluginapi.QuotaResetResponse{
+			Success: false,
+			Message: "refresh was superseded by newer account state; retry",
+		})
 	}
 
 	client, err := a.newClient(cfg, proxyURL, req.Host.ProxyURL, true)
@@ -1736,11 +1733,24 @@ func (a *application) handleQuotaReset(raw []byte) []byte {
 			Message: "credential is disabled in CPA",
 		})
 	}
-	if postStatus == committedAuthKeyMismatch {
+	if a.host != nil && postStatus != committedAuthActive && !(postStatus == committedAuthNotFound && a.tracker.IsPendingRegistration(req.AuthID, a.now())) {
 		return okEnvelope(pluginapi.QuotaResetResponse{
 			Success: false,
 			Message: "refresh was superseded by newer account state; retry",
 		})
+	}
+	if needsAdopt {
+		obsStartedAt := fence.StartedAt
+		adoptedCfg, adoptedFence, adopted := a.tracker.AdoptVerifiedKey(req.AuthID, fp, fence, a.now())
+		if !adopted {
+			return okEnvelope(pluginapi.QuotaResetResponse{
+				Success: false,
+				Message: "refresh was superseded by newer account state; retry",
+			})
+		}
+		adoptedFence.StartedAt = obsStartedAt
+		cfg = adoptedCfg
+		fence = adoptedFence
 	}
 	if err != nil {
 		var apiErr *juice.APIError
@@ -2250,6 +2260,12 @@ func (a *application) refreshAccountAsync(cfg juice.Config, origFence juice.Writ
 		ctx, cancel := context.WithTimeout(workerCtx, 15*time.Second)
 		defer cancel()
 		snap, err := client.GetAccount(ctx, apiKey)
+		if a.host != nil {
+			postStatus := a.inspectCommittedKey(authID, fp)
+			if postStatus != committedAuthActive && !(postStatus == committedAuthNotFound && a.tracker.IsPendingRegistration(authID, a.now())) {
+				return
+			}
+		}
 		if err != nil {
 			var apiErr *juice.APIError
 			if errors.As(err, &apiErr) {
@@ -2293,11 +2309,11 @@ func (a *application) inspectCommittedKey(authID, fingerprint string) committedA
 		if id != authID {
 			continue
 		}
+		if f.Disabled {
+			return committedAuthDisabled
+		}
 		rawJSON, err := a.readAuthJSON(f)
 		if err != nil {
-			if f.Disabled {
-				return committedAuthDisabled
-			}
 			return committedAuthNotFound
 		}
 		k, _, err := juice.ExtractAPIKey(rawJSON)
@@ -2306,9 +2322,6 @@ func (a *application) inspectCommittedKey(authID, fingerprint string) committedA
 		}
 		if juice.KeyFingerprint(k) != fingerprint {
 			return committedAuthKeyMismatch
-		}
-		if f.Disabled {
-			return committedAuthDisabled
 		}
 		return committedAuthActive
 	}

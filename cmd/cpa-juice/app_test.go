@@ -1807,4 +1807,68 @@ func TestRound17PlaygroundSlotMidPostDebitDupNullLegacyProxyAndRollbackResume(t 
 	case <-time.After(time.Second):
 		t.Fatal("configure did not signal reconcilerWake to rearm refresh timer")
 	}
+
+	// Round 31 regressions:
+	// 1. Unrelated reconfigure with same quota_cache_seconds must NOT reset the refresh timer.
+	_ = callApp(t, aTimer, pluginabi.MethodPluginReconfigure, map[string]any{
+		"schema_version": pluginabi.SchemaVersion,
+		"config_yaml":    []byte("enabled: false\nquota_cache_seconds: 5\n"),
+	})
+	select {
+	case <-aTimer.reconcilerWake:
+		t.Fatal("unrelated reconfigure with unchanged quota_cache_seconds signaled reconcilerWake")
+	default:
+	}
+
+	// 2. Mid-fetch disable of an untracked active credential must NOT leave a provisional record in TotalAccounts.
+	midDisabled.Store(false)
+	aProv := newApplication(func(method string, payload any, dst any) error {
+		switch method {
+		case pluginabi.MethodHostAuthList:
+			if midDisabled.Load() {
+				return json.Unmarshal([]byte(`{"files":[{"id":"prov.json","name":"prov.json","provider":"juice","type":"juice","disabled":true}]}`), dst)
+			}
+			return json.Unmarshal([]byte(`{"files":[{"id":"prov.json","name":"prov.json","provider":"juice","type":"juice","disabled":false}]}`), dst)
+		case pluginabi.MethodHostAuthGet:
+			return json.Unmarshal([]byte(`{"json":{"type":"juice","api_key":"ms_live_provisional_12345"}}`), dst)
+		}
+		return nil
+	})
+	defer aProv.stop()
+	_ = callApp(t, aProv, pluginabi.MethodPluginRegister, map[string]any{
+		"schema_version": pluginabi.SchemaVersion,
+		"config_yaml":    []byte("enabled: true\nbase_url: " + srvMidDis.URL + "\n"),
+	})
+	qProv := callApp(t, aProv, pluginabi.MethodQuotaFetch, pluginapi.QuotaFetchRequest{
+		AuthID:      "prov.json",
+		Provider:    "juice",
+		StorageJSON: []byte(`{"type":"juice","api_key":"ms_live_provisional_12345"}`),
+	})
+	if !qProv.OK {
+		t.Fatalf("quota.fetch on mid-disabled credential should return live quota: %+v", qProv.Error)
+	}
+	if sum := aProv.tracker.Summary(time.Now()); sum.TotalAccounts != 0 {
+		t.Fatalf("mid-fetch disable left provisional account in pool totals: %+v", sum)
+	}
+
+	// 3. Pruned credential with an active reservation must be excluded from Summary immediately and tombstoned on release.
+	trPrune := juice.NewTracker(juice.DefaultConfig())
+	nowP := time.Now()
+	_, fP, _ := trPrune.BeginObservation("res-dis.json", "fp-p", nowP)
+	trPrune.RecordAccount("res-dis.json", "p", "ms_live_p", "fp-p", juice.AccountSnapshot{
+		Enabled: true,
+		Credits: juice.AccountCredits{AvailableUSD: 3, BalanceUSD: 3, EstimatedPerDesignUSD: 0.6, DesignsLeft: 5},
+	}, fP, nowP)
+	if !trPrune.TryReserve("res-dis.json", "r1", fP, nowP.Add(time.Second)) {
+		t.Fatal("expected TryReserve to succeed")
+	}
+	epP, lsP, _ := trPrune.BeginInventorySnapshot()
+	trPrune.Prune(map[string]struct{}{}, epP, lsP, nowP.Add(2*time.Second))
+	if sum := trPrune.Summary(nowP.Add(2 * time.Second)); sum.TotalAccounts != 0 || sum.TotalBalanceUSD != 0 {
+		t.Fatalf("Prune retained disabled/deleted balance in Summary while reservation active: %+v", sum)
+	}
+	trPrune.ReleaseReservation("res-dis.json", "r1", fP, nowP.Add(3*time.Second))
+	if _, ok := trPrune.Get("res-dis.json", nowP.Add(3*time.Second)); ok {
+		t.Fatal("expected prunedPending record to be deleted once last reservation released")
+	}
 }
