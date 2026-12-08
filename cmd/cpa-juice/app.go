@@ -309,6 +309,14 @@ func (a *application) resolveProxyURL(cfg juice.Config, authProxy, reqHostProxy 
 	return strings.TrimSpace(cfg.GlobalProxyURL)
 }
 
+func (a *application) effectivePostProxy(postCfg juice.Config, postProxy, reqHostProxy, postCachedProxy string, preHostGen, postHostGen uint64) string {
+	hostProxy := reqHostProxy
+	if postHostGen != preHostGen {
+		hostProxy = postCachedProxy
+	}
+	return a.resolveProxyURL(postCfg, postProxy, hostProxy, true)
+}
+
 func (a *application) newClient(cfg juice.Config, authProxy, reqHostProxy string, hasReqHost bool) (*juice.Client, error) {
 	effectiveProxy := a.resolveProxyURL(cfg, authProxy, reqHostProxy, hasReqHost)
 	return juice.NewClientWithProxy(cfg.BaseURL, effectiveProxy)
@@ -868,9 +876,10 @@ func (a *application) handleAuthRefresh(raw []byte) []byte {
 				})
 			}
 		}
-		postCfg, _, _, _, _, _ := a.operationalHostSnapshot()
-		if trackInPool && (a.resolveProxyURL(postCfg, postProxy, req.Host.ProxyURL, true) != usedProxy ||
-			(strings.TrimSpace(req.Host.ProxyURL) == "" && strings.TrimSpace(postProxy) == "" && a.hostSummaryGeneration() != preHostGen)) {
+		postCfg, _, postCachedProxy, _, _, postOperational := a.operationalHostSnapshot()
+		postHostGen := a.hostSummaryGeneration()
+		if trackInPool && (!postOperational || postCfg.BaseURL != cfg.BaseURL ||
+			a.effectivePostProxy(postCfg, postProxy, req.Host.ProxyURL, postCachedProxy, preHostGen, postHostGen) != usedProxy) {
 			return errorEnvelope(&pluginabi.Error{
 				Code:       pluginabi.ErrorCodeRequestScoped,
 				Message:    "auth refresh superseded by proxy or configuration change; retry",
@@ -929,6 +938,19 @@ func (a *application) handleAuthRefresh(raw []byte) []byte {
 	meta["designs_left"] = st.DesignsLeft
 	meta["active_jobs"] = st.ActiveJobs
 	meta["enabled"] = st.Enabled
+	projected := make(map[string]any)
+	if err := json.Unmarshal(req.StorageJSON, &projected); err == nil {
+		for k, v := range meta {
+			projected[k] = v
+		}
+		if encoded, mErr := json.Marshal(projected); mErr == nil && len(encoded) > (1<<20)-(8<<10) {
+			return errorEnvelope(&pluginabi.Error{
+				Code:       pluginabi.ErrorCodeRequestScoped,
+				Message:    "refreshed Juice auth file would exceed maximum persisted size",
+				HTTPStatus: http.StatusBadRequest,
+			})
+		}
+	}
 	attrs := make(map[string]string, len(req.Attributes)+4)
 	for k, v := range req.Attributes {
 		attrs[k] = v
@@ -1020,13 +1042,20 @@ func (a *application) handleModelsForAuth(raw []byte) []byte {
 						})
 					}
 				}
-				postCfg, _, _, _, _, _ := a.operationalHostSnapshot()
-				if a.host != nil && (a.resolveProxyURL(postCfg, postProxy, req.Host.ProxyURL, true) != usedProxy ||
-					(strings.TrimSpace(req.Host.ProxyURL) == "" && strings.TrimSpace(postProxy) == "" && a.hostSummaryGeneration() != preHostGen)) {
-					// Proxy or host summary changed during GetAccount: do not commit
+				postCfg, _, postCachedProxy, _, _, postOperational := a.operationalHostSnapshot()
+				if !postOperational {
+					return okEnvelope(pluginapi.ModelResponse{
+						Provider: juice.ProviderID,
+						Models:   staticJuiceModels(),
+					})
+				}
+				postHostGen := a.hostSummaryGeneration()
+				postEffectiveProxy := a.effectivePostProxy(postCfg, postProxy, req.Host.ProxyURL, postCachedProxy, preHostGen, postHostGen)
+				if postCfg.BaseURL != cfg.BaseURL || (a.host != nil && postEffectiveProxy != usedProxy) {
+					// Endpoint, proxy, or host summary changed during GetAccount: do not commit
 					// result from the superseded route, and switch for GetModels.
 					stillTrack = false
-					updatedClient, cErr := a.newClient(postCfg, postProxy, req.Host.ProxyURL, true)
+					updatedClient, cErr := juice.NewClientWithProxy(postCfg.BaseURL, postEffectiveProxy)
 					if cErr != nil {
 						return okEnvelope(pluginapi.ModelResponse{
 							Provider: juice.ProviderID,
@@ -1931,9 +1960,10 @@ func (a *application) handleQuotaFetch(raw []byte) []byte {
 				})
 			}
 		}
-		postCfg, _, _, _, _, _ := a.operationalHostSnapshot()
-		if trackInPool && (a.resolveProxyURL(postCfg, postProxy, req.Host.ProxyURL, true) != usedProxy ||
-			(strings.TrimSpace(req.Host.ProxyURL) == "" && strings.TrimSpace(postProxy) == "" && a.hostSummaryGeneration() != preHostGen)) {
+		postCfg, _, postCachedProxy, _, _, postOperational := a.operationalHostSnapshot()
+		postHostGen := a.hostSummaryGeneration()
+		if trackInPool && (!postOperational || postCfg.BaseURL != cfg.BaseURL ||
+			a.effectivePostProxy(postCfg, postProxy, req.Host.ProxyURL, postCachedProxy, preHostGen, postHostGen) != usedProxy) {
 			return errorEnvelope(&pluginabi.Error{
 				Code:       pluginabi.ErrorCodeRequestScoped,
 				Message:    "quota fetch superseded by configuration or credential change; retry",
@@ -2107,9 +2137,10 @@ func (a *application) handleQuotaReset(raw []byte) []byte {
 				})
 			}
 		}
-		postCfg, _, _, _, _, _ := a.operationalHostSnapshot()
-		if a.resolveProxyURL(postCfg, postProxy, req.Host.ProxyURL, true) != usedProxy ||
-			(strings.TrimSpace(req.Host.ProxyURL) == "" && strings.TrimSpace(postProxy) == "" && a.hostSummaryGeneration() != preHostGen) {
+		postCfg, _, postCachedProxy, _, _, postOperational := a.operationalHostSnapshot()
+		postHostGen := a.hostSummaryGeneration()
+		if !postOperational || postCfg.BaseURL != cfg.BaseURL ||
+			a.effectivePostProxy(postCfg, postProxy, req.Host.ProxyURL, postCachedProxy, preHostGen, postHostGen) != usedProxy {
 			return okEnvelope(pluginapi.QuotaResetResponse{
 				Success: false,
 				Message: "refresh was superseded by newer account state; retry",
@@ -2316,8 +2347,9 @@ func (a *application) handleAddAccount(baseCtx context.Context, body []byte) []b
 					}
 					isDisabled := f.Disabled || parsed.Disabled
 					var st juice.AccountState
-					if !isDisabled && origEpoch == a.tracker.Epoch() && !a.isAwaitingHostSummary() &&
-						a.resolveProxyURL(cfg, parsed.ProxyURL, cachedProxy, true) == usedVerifyProxy {
+					curCfg, curEpoch, curCachedProxy, curAwaiting, _, curOperational := a.operationalHostSnapshot()
+					if !isDisabled && curOperational && curEpoch == origEpoch && !curAwaiting &&
+						a.resolveProxyURL(curCfg, parsed.ProxyURL, curCachedProxy, true) == usedVerifyProxy {
 						_, fence, matched := a.tracker.BeginObservation(authID, fp, reqStartedAt)
 						if matched {
 							fence.Epoch = origEpoch
@@ -2473,27 +2505,33 @@ func (a *application) handleAddAccount(baseCtx context.Context, body []byte) []b
 	var prePublishList struct {
 		Files []pluginapi.HostAuthFileEntry `json:"files"`
 	}
-	if err := a.host(pluginabi.MethodHostAuthList, struct{}{}, &prePublishList); err == nil {
-		for _, f := range prePublishList.Files {
-			if p := strings.TrimSpace(f.Path); p != "" {
-				if !isPathWithinDir(p, authDir) {
-					return mgmtJSON(http.StatusConflict, map[string]string{"error": "CPA auth directory changed while saving account; retry"})
+	if err := a.host(pluginabi.MethodHostAuthList, struct{}{}, &prePublishList); err != nil {
+		return mgmtJSON(http.StatusServiceUnavailable, map[string]string{"error": "unable to re-verify existing auth files before saving: " + err.Error()})
+	}
+	for _, f := range prePublishList.Files {
+		if p := strings.TrimSpace(f.Path); p != "" {
+			if !isPathWithinDir(p, authDir) {
+				return mgmtJSON(http.StatusConflict, map[string]string{"error": "CPA auth directory changed while saving account; retry"})
+			}
+		}
+		if strings.EqualFold(f.Provider, juice.ProviderID) || strings.EqualFold(f.Type, juice.ProviderID) {
+			rawExist, rErr := a.readAuthJSON(f)
+			if rErr != nil {
+				if strings.Contains(rErr.Error(), "exceeds") || os.IsNotExist(rErr) {
+					continue
 				}
-				if input.Replace && proxyURL == "" && normalizeDirPath(p) == normalizeDirPath(candidatePath) {
-					if rawExist, rErr := a.readAuthJSON(f); rErr == nil {
-						if parsedExist, isJuiceExist, pErr := juice.ParseStoredAuth(rawExist); pErr == nil && isJuiceExist &&
-							juice.KeyFingerprint(parsedExist.APIKey) == fp && strings.TrimSpace(parsedExist.ProxyURL) != "" {
-							return mgmtJSON(http.StatusConflict, map[string]string{"error": "account was uploaded concurrently with a saved proxy; retry"})
-						}
-					}
-				}
+				return mgmtJSON(http.StatusConflict, map[string]string{"error": "existing Juice auth file changed while saving account; retry"})
+			}
+			if parsedExist, isJuiceExist, pErr := juice.ParseStoredAuth(rawExist); pErr == nil && isJuiceExist &&
+				juice.KeyFingerprint(parsedExist.APIKey) == fp {
+				return mgmtJSON(http.StatusConflict, map[string]string{"error": "account was uploaded concurrently; retry"})
 			}
 		}
 	}
 
-	// Hold a.mu.RLock across the final config/enabled/epoch/authDir checks,
-	// atomic publish, and tracker adoption so plugin.reconfigure / auth-dir
-	// changes or newer replacements cannot interleave with publication.
+	// Hold a.mu.RLock across the final config/enabled/epoch/authDir/proxy checks,
+	// atomic publish, and tracker adoption so plugin.reconfigure / auth-dir /
+	// proxy changes or newer replacements cannot interleave with publication.
 	a.mu.RLock()
 	if a.stopping || !a.hasValidConfig || !a.cfg.Enabled || origEpoch != a.tracker.Epoch() {
 		a.mu.RUnlock()
@@ -2503,10 +2541,19 @@ func (a *application) handleAddAccount(baseCtx context.Context, body []byte) []b
 		a.mu.RUnlock()
 		return mgmtJSON(http.StatusConflict, map[string]string{"error": "CPA auth directory changed while saving account; retry"})
 	}
+	if a.resolveProxyURL(a.cfg, proxyURL, a.cachedHostProxy, true) != usedVerifyProxy {
+		a.mu.RUnlock()
+		return mgmtJSON(http.StatusConflict, map[string]string{"error": "CPA proxy configuration changed while verifying account; retry"})
+	}
 	if input.Replace && proxyURL == "" {
 		// Re-check disk directly (including unregistered concurrent uploads) so
 		// os.Rename cannot overwrite a concurrently saved proxy_url.
-		if rawDisk, rErr := readRegularFileLimited(candidatePath, 1<<20); rErr == nil {
+		rawDisk, rErr := readRegularFileLimited(candidatePath, 1<<20)
+		if rErr != nil && !os.IsNotExist(rErr) {
+			a.mu.RUnlock()
+			return mgmtJSON(http.StatusConflict, map[string]string{"error": "target auth file changed while saving account; retry"})
+		}
+		if rErr == nil {
 			if parsedDisk, isJuiceDisk, pErr := juice.ParseStoredAuth(rawDisk); pErr == nil && isJuiceDisk &&
 				juice.KeyFingerprint(parsedDisk.APIKey) == fp && strings.TrimSpace(parsedDisk.ProxyURL) != "" {
 				a.mu.RUnlock()
