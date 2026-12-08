@@ -159,27 +159,28 @@ func ParseStoredAuth(raw []byte) (StoredAuth, bool, error) {
 	if err != nil {
 		return StoredAuth{}, true, err
 	}
+	partial := StoredAuth{
+		Type:     ProviderID,
+		APIKey:   key,
+		Label:    strings.TrimSpace(base.Label),
+		Disabled: base.Disabled,
+	}
 	var rawProxy string
 	if rawVal, hasCanonicalProxy := envelope["proxy_url"]; hasCanonicalProxy {
 		if err := json.Unmarshal(rawVal, &rawProxy); err != nil {
-			return StoredAuth{}, true, fmt.Errorf("invalid proxy_url in juice auth JSON: %w", err)
+			return partial, true, fmt.Errorf("invalid proxy_url in juice auth JSON: %w", err)
 		}
 	} else if rawLegacy, hasLegacyProxy := envelope["proxy-url"]; hasLegacyProxy {
 		if err := json.Unmarshal(rawLegacy, &rawProxy); err != nil {
-			return StoredAuth{}, true, fmt.Errorf("invalid proxy-url in juice auth JSON: %w", err)
+			return partial, true, fmt.Errorf("invalid proxy-url in juice auth JSON: %w", err)
 		}
 	}
 	proxyURL, err := ValidateProxyURL(strings.TrimSpace(rawProxy))
 	if err != nil {
-		return StoredAuth{}, true, err
+		return partial, true, err
 	}
-	return StoredAuth{
-		Type:     ProviderID,
-		APIKey:   key,
-		Label:    strings.TrimSpace(base.Label),
-		ProxyURL: proxyURL,
-		Disabled: base.Disabled,
-	}, true, nil
+	partial.ProxyURL = proxyURL
+	return partial, true, nil
 }
 
 // ExtractAPIKey strictly requires type == "juice" and a valid ms_live_... key so

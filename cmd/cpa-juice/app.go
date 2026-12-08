@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -997,6 +998,14 @@ func (a *application) handleModelsForAuth(raw []byte) []byte {
 	if apiKey, proxyURL, err := juice.ExtractAPIKey(req.StorageJSON); err == nil {
 		fp := juice.KeyFingerprint(apiKey)
 		prefix := juice.SanitizeKeyPrefix(apiKey)
+		_, preEpoch, _, preAwaiting, _, preOperational := a.operationalHostSnapshot()
+		if !preOperational {
+			return okEnvelope(pluginapi.ModelResponse{
+				Provider: juice.ProviderID,
+				Models:   staticJuiceModels(),
+			})
+		}
+		preHostGen := a.hostSummaryGeneration()
 		cfg, fence, matched, exists := a.tracker.PeekObservationWithExists(req.AuthID, fp, a.now())
 		status, liveProxy := a.inspectCommittedKeyWithProxy(req.AuthID, fp)
 		wasPending := false
@@ -1019,9 +1028,23 @@ func (a *application) handleModelsForAuth(raw []byte) []byte {
 		}
 		canTrack := true
 		needsAdopt := !matched || !exists
-		_, preEpoch, _, preAwaiting, _, _ := a.operationalHostSnapshot()
-		usedProxy := a.resolveProxyURL(cfg, proxyURL, req.Host.ProxyURL, true)
-		preHostGen := a.hostSummaryGeneration()
+		midCfg, midEpoch, midCachedProxy, midAwaiting, _, midOperational := a.operationalHostSnapshot()
+		if !midOperational || (midAwaiting && (!preAwaiting || midEpoch != preEpoch)) {
+			return okEnvelope(pluginapi.ModelResponse{
+				Provider: juice.ProviderID,
+				Models:   staticJuiceModels(),
+			})
+		}
+		midHostGen := a.hostSummaryGeneration()
+		baseHostProxy := req.Host.ProxyURL
+		if midHostGen != preHostGen || (!midAwaiting && strings.TrimSpace(midCachedProxy) != "" && strings.TrimSpace(baseHostProxy) == "") {
+			baseHostProxy = midCachedProxy
+		}
+		cfg = midCfg
+		preEpoch = midEpoch
+		preAwaiting = midAwaiting
+		preHostGen = midHostGen
+		usedProxy := a.resolveProxyURL(cfg, proxyURL, baseHostProxy, true)
 		if client, err := juice.NewClientWithProxy(cfg.BaseURL, usedProxy); err == nil {
 			ctx, cancel := context.WithTimeout(baseCtx, 10*time.Second)
 			defer cancel()
@@ -1057,7 +1080,7 @@ func (a *application) handleModelsForAuth(raw []byte) []byte {
 					})
 				}
 				postHostGen := a.hostSummaryGeneration()
-				postEffectiveProxy := a.effectivePostProxy(postCfg, postProxy, req.Host.ProxyURL, postCachedProxy, preHostGen, postHostGen)
+				postEffectiveProxy := a.effectivePostProxy(postCfg, postProxy, baseHostProxy, postCachedProxy, preHostGen, postHostGen)
 				if postCfg.BaseURL != cfg.BaseURL || (a.host != nil && postEffectiveProxy != usedProxy) {
 					// Endpoint, proxy, or host summary changed during GetAccount: do not commit
 					// result from the superseded route, and switch for GetModels.
@@ -2307,20 +2330,25 @@ func (a *application) handleAddAccount(baseCtx context.Context, hostCallbackID s
 	if err != nil {
 		return mgmtJSON(http.StatusBadRequest, map[string]string{"error": err.Error()})
 	}
-	ctx, cancel := context.WithTimeout(baseCtx, 20*time.Second)
-	defer cancel()
-	stopWatcher := a.startDisconnectWatcher(ctx, cancel, hostCallbackID)
+	reqCtx, reqCancel := context.WithCancel(baseCtx)
+	defer reqCancel()
+	stopWatcher := a.startDisconnectWatcher(reqCtx, reqCancel, hostCallbackID)
 	defer stopWatcher()
+	if reqCtx.Err() != nil || !a.isHostCallbackAlive(hostCallbackID) {
+		return mgmtJSON(499, map[string]string{"error": "request canceled"})
+	}
+	ctx, cancel := context.WithTimeout(reqCtx, 20*time.Second)
+	defer cancel()
 
 	reqStartedAt := a.now()
 	snap, err := client.GetAccount(ctx, apiKey)
 	if err != nil {
-		if !a.isHostCallbackAlive(hostCallbackID) {
+		if reqCtx.Err() != nil || !a.isHostCallbackAlive(hostCallbackID) {
 			return mgmtJSON(499, map[string]string{"error": "request canceled"})
 		}
 		return mgmtJSON(http.StatusBadRequest, map[string]string{"error": "failed to verify Juice API key: " + juice.SanitizeMessage(err.Error())})
 	}
-	if !a.isHostCallbackAlive(hostCallbackID) {
+	if reqCtx.Err() != nil || !a.isHostCallbackAlive(hostCallbackID) {
 		return mgmtJSON(499, map[string]string{"error": "request canceled"})
 	}
 	if origEpoch != a.tracker.Epoch() {
@@ -2443,37 +2471,37 @@ func (a *application) handleAddAccount(baseCtx context.Context, hostCallbackID s
 			"error": "CPA auth directory is not yet known; retry after startup",
 		})
 	}
-	// Also check unregistered .json files already in authDir so a custom-named
-	// or pre-watcher file with the same key returns idempotent 200 instead of
-	// creating a duplicate file or overwriting its saved proxy on replace=true.
-	if entries, err := os.ReadDir(authDir); err == nil {
-		for _, e := range entries {
-			if e.IsDir() || !strings.HasSuffix(strings.ToLower(e.Name()), ".json") {
-				continue
-			}
-			fullPath := filepath.Join(authDir, e.Name())
-			rawDisk, rErr := readRegularFileLimited(fullPath, 1<<20)
-			if rErr != nil {
-				continue
-			}
-			if parsedDisk, isJuiceDisk, pErr := juice.ParseStoredAuth(rawDisk); pErr == nil && isJuiceDisk && juice.KeyFingerprint(parsedDisk.APIKey) == fp {
-				var existingState juice.AccountState
-				if !parsedDisk.Disabled {
-					var ok bool
-					existingState, ok = a.tracker.GetForKey(e.Name(), fp, origEpoch, a.now())
-					if !ok {
-						existingState = juice.BuildAccountState(e.Name(), parsedDisk.Label, prefix, &snap, cfg, a.now())
-					}
-				}
-				return mgmtJSON(http.StatusOK, map[string]any{
-					"file":           e.Name(),
-					"path":           fullPath,
-					"already_exists": true,
-					"disabled":       parsedDisk.Disabled,
-					"account":        existingState,
-				})
-			}
+	// Also check unregistered .json files already in authDir (recursively, matching
+	// CPA's filestore) so a custom-named, nested, or pre-watcher file with the same
+	// key returns idempotent 200 instead of creating a duplicate file.
+	var foundDiskResp []byte
+	_ = walkAuthJSONFiles(authDir, func(fullPath, relName string) error {
+		rawDisk, rErr := readRegularFileLimited(fullPath, 1<<20)
+		if rErr != nil {
+			return nil
 		}
+		if parsedDisk, isJuiceDisk, pErr := juice.ParseStoredAuth(rawDisk); pErr == nil && isJuiceDisk && juice.KeyFingerprint(parsedDisk.APIKey) == fp {
+			var existingState juice.AccountState
+			if !parsedDisk.Disabled {
+				var ok bool
+				existingState, ok = a.tracker.GetForKey(relName, fp, origEpoch, a.now())
+				if !ok {
+					existingState = juice.BuildAccountState(relName, parsedDisk.Label, prefix, &snap, cfg, a.now())
+				}
+			}
+			foundDiskResp = mgmtJSON(http.StatusOK, map[string]any{
+				"file":           relName,
+				"path":           fullPath,
+				"already_exists": true,
+				"disabled":       parsedDisk.Disabled,
+				"account":        existingState,
+			})
+			return errStopWalk
+		}
+		return nil
+	})
+	if foundDiskResp != nil {
+		return foundDiskResp
 	}
 
 	stored := juice.StoredAuth{
@@ -2562,13 +2590,13 @@ func (a *application) handleAddAccount(baseCtx context.Context, hostCallbackID s
 		}
 	}
 
-	if !a.isHostCallbackAlive(hostCallbackID) {
+	if reqCtx.Err() != nil || !a.isHostCallbackAlive(hostCallbackID) {
 		return mgmtJSON(499, map[string]string{"error": "request canceled"})
 	}
 
 	// Hold a.mu.RLock across the final config/enabled/epoch/authDir/proxy checks,
-	// disk duplicate & symlink checks, atomic publish, and tracker adoption so
-	// plugin.reconfigure / auth-dir / proxy changes or concurrent uploads cannot
+	// recursive disk duplicate & symlink checks, atomic publish, and tracker adoption
+	// so plugin.reconfigure / auth-dir / proxy changes or concurrent uploads cannot
 	// interleave with publication.
 	a.mu.RLock()
 	if a.stopping || !a.hasValidConfig || !a.cfg.Enabled || origEpoch != a.tracker.Epoch() {
@@ -2583,38 +2611,42 @@ func (a *application) handleAddAccount(baseCtx context.Context, hostCallbackID s
 		a.mu.RUnlock()
 		return mgmtJSON(http.StatusConflict, map[string]string{"error": "CPA proxy configuration changed while verifying account; retry"})
 	}
-	// Re-scan authDir on disk immediately before publish so a concurrently
-	// written, not-yet-registered file under another filename cannot duplicate the key.
-	finalEntries, dirErr := os.ReadDir(authDir)
-	if dirErr != nil {
-		a.mu.RUnlock()
-		return mgmtJSON(http.StatusConflict, map[string]string{"error": "unable to re-scan auth directory before saving; retry"})
-	}
-	for _, e := range finalEntries {
-		if e.IsDir() || !strings.HasSuffix(strings.ToLower(e.Name()), ".json") {
-			continue
-		}
-		fullPath := filepath.Join(authDir, e.Name())
+	// Re-scan authDir recursively on disk immediately before publish so a
+	// concurrently written, not-yet-registered file under another filename or
+	// subdirectory cannot duplicate the key.
+	var finalScanConflict string
+	scanErr := walkAuthJSONFiles(authDir, func(fullPath, _ string) error {
 		if input.Replace && normalizeDirPath(fullPath) == normalizeDirPath(candidatePath) {
-			continue
+			return nil
 		}
 		rawDisk, rErr := readRegularFileLimited(fullPath, 1<<20)
 		if rErr != nil {
 			if os.IsNotExist(rErr) || strings.Contains(rErr.Error(), "exceeds") {
-				continue
+				return nil
 			}
-			a.mu.RUnlock()
-			return mgmtJSON(http.StatusConflict, map[string]string{"error": "existing auth file changed while saving account; retry"})
+			finalScanConflict = "existing auth file changed while saving account; retry"
+			return errStopWalk
 		}
-		if parsedDisk, isJuiceDisk, pErr := juice.ParseStoredAuth(rawDisk); pErr == nil && isJuiceDisk &&
-			juice.KeyFingerprint(parsedDisk.APIKey) == fp {
-			a.mu.RUnlock()
-			return mgmtJSON(http.StatusConflict, map[string]string{"error": "account was uploaded concurrently; retry"})
+		parsedDisk, isJuiceDisk, pErr := juice.ParseStoredAuth(rawDisk)
+		if isJuiceDisk && (pErr != nil || juice.KeyFingerprint(parsedDisk.APIKey) == fp) {
+			finalScanConflict = "account was uploaded concurrently; retry"
+			return errStopWalk
 		}
+		return nil
+	})
+	if finalScanConflict != "" {
+		a.mu.RUnlock()
+		return mgmtJSON(http.StatusConflict, map[string]string{"error": finalScanConflict})
+	}
+	if scanErr != nil {
+		a.mu.RUnlock()
+		return mgmtJSON(http.StatusConflict, map[string]string{"error": "unable to re-scan auth directory before saving; retry"})
 	}
 	if input.Replace {
-		// Re-check target identity and file type via Lstat (does not follow symlinks)
-		// right before os.Rename for both empty and non-empty proxy_url.
+		// Re-check target identity, file type via Lstat (does not follow symlinks),
+		// and same-key concurrent uploads right before os.Rename for BOTH empty
+		// and non-empty proxy_url so a concurrent upload never loses its disabled
+		// flag, proxy_url, or metadata.
 		preInfo, lErr := os.Lstat(candidatePath)
 		if lErr != nil && !os.IsNotExist(lErr) {
 			a.mu.RUnlock()
@@ -2626,7 +2658,7 @@ func (a *application) handleAddAccount(baseCtx context.Context, hostCallbackID s
 				"error": fmt.Sprintf("refusing to replace non-regular target %s", fileName),
 			})
 		}
-		if proxyURL == "" && lErr == nil {
+		if lErr == nil {
 			rawDisk, rErr := readRegularFileLimited(candidatePath, 1<<20)
 			if rErr != nil {
 				a.mu.RUnlock()
@@ -2637,12 +2669,16 @@ func (a *application) handleAddAccount(baseCtx context.Context, hostCallbackID s
 				a.mu.RUnlock()
 				return mgmtJSON(http.StatusConflict, map[string]string{"error": "target auth file changed while saving account; retry"})
 			}
-			if parsedDisk, isJuiceDisk, pErr := juice.ParseStoredAuth(rawDisk); pErr == nil && isJuiceDisk &&
-				juice.KeyFingerprint(parsedDisk.APIKey) == fp && strings.TrimSpace(parsedDisk.ProxyURL) != "" {
+			parsedDisk, isJuiceDisk, pErr := juice.ParseStoredAuth(rawDisk)
+			if isJuiceDisk && (pErr != nil || juice.KeyFingerprint(parsedDisk.APIKey) == fp) {
 				a.mu.RUnlock()
-				return mgmtJSON(http.StatusConflict, map[string]string{"error": "account was uploaded concurrently with a saved proxy; retry"})
+				return mgmtJSON(http.StatusConflict, map[string]string{"error": "account was uploaded concurrently; retry"})
 			}
 		}
+	}
+	if reqCtx.Err() != nil {
+		a.mu.RUnlock()
+		return mgmtJSON(499, map[string]string{"error": "request canceled"})
 	}
 	preFence, _ := a.tracker.BeginRefreshObservation(fileName, 0, a.now())
 	var publishErr error
@@ -2948,6 +2984,43 @@ func (a *application) verifyPendingDiskFile(authID, fp string) (string, bool) {
 	return strings.TrimSpace(parsed.ProxyURL), true
 }
 
+var errStopWalk = errors.New("stop walk")
+
+// walkAuthJSONFiles recursively walks rootDir for .json files (matching CPA's
+// filestore traversal), ignoring dot-prefixed temp files/directories.
+func walkAuthJSONFiles(rootDir string, fn func(fullPath, relName string) error) error {
+	if rootDir == "" {
+		return nil
+	}
+	err := filepath.WalkDir(rootDir, func(path string, d fs.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			if os.IsNotExist(walkErr) {
+				return nil
+			}
+			return walkErr
+		}
+		if d.IsDir() {
+			if path != rootDir && strings.HasPrefix(d.Name(), ".") {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		name := d.Name()
+		if strings.HasPrefix(name, ".") || !strings.HasSuffix(strings.ToLower(name), ".json") {
+			return nil
+		}
+		rel, relErr := filepath.Rel(rootDir, path)
+		if relErr != nil {
+			rel = name
+		}
+		return fn(path, filepath.ToSlash(rel))
+	})
+	if errors.Is(err, errStopWalk) {
+		return nil
+	}
+	return err
+}
+
 func (a *application) findExistingProxyForKey(fp string) (string, error) {
 	if fp == "" {
 		return "", nil
@@ -2975,36 +3048,60 @@ func (a *application) findExistingProxyForKey(fp string) (string, error) {
 				}
 				return "", fmt.Errorf("unable to read existing Juice auth file for proxy lookup: %w", err)
 			}
-			if parsed, isJuiceFile, err := juice.ParseStoredAuth(rawJSON); err == nil && isJuiceFile && juice.KeyFingerprint(parsed.APIKey) == fp {
+			parsed, isJuiceFile, pErr := juice.ParseStoredAuth(rawJSON)
+			if isJuiceFile && pErr != nil {
+				if parsed.APIKey != "" && juice.KeyFingerprint(parsed.APIKey) == fp {
+					return "", fmt.Errorf("existing Juice auth file for this key has invalid proxy configuration: %w", pErr)
+				}
+				return "", fmt.Errorf("existing Juice auth file is invalid: %w", pErr)
+			}
+			if isJuiceFile && juice.KeyFingerprint(parsed.APIKey) == fp {
 				if p := strings.TrimSpace(parsed.ProxyURL); p != "" {
 					return p, nil
 				}
 			}
 		}
 	}
-	// Also check unregistered auth files on disk in cachedAuthDir so immediate
-	// duplicate retries before CPA watcher ingestion still use the saved proxy.
+	// Also check unregistered auth files recursively on disk in cachedAuthDir so
+	// immediate duplicate retries or nested files before CPA watcher ingestion still
+	// use the saved proxy (or reject if the saved proxy is invalid).
 	if normDir != "" {
-		entries, err := os.ReadDir(normDir)
-		if err != nil && !os.IsNotExist(err) {
-			return "", fmt.Errorf("unable to scan auth directory for proxy lookup: %w", err)
-		}
-		for _, e := range entries {
-			if e.IsDir() || !strings.HasSuffix(strings.ToLower(e.Name()), ".json") {
-				continue
-			}
-			rawJSON, err := readRegularFileLimited(filepath.Join(normDir, e.Name()), 1<<20)
+		var foundProxy string
+		var lookupErr error
+		walkErr := walkAuthJSONFiles(normDir, func(fullPath, _ string) error {
+			rawJSON, err := readRegularFileLimited(fullPath, 1<<20)
 			if err != nil {
 				if os.IsNotExist(err) || strings.Contains(err.Error(), "exceeds") {
-					continue
+					return nil
 				}
-				return "", fmt.Errorf("unable to read existing auth file on disk for proxy lookup: %w", err)
+				lookupErr = fmt.Errorf("unable to read existing auth file on disk for proxy lookup: %w", err)
+				return errStopWalk
 			}
-			if parsed, isJuiceFile, err := juice.ParseStoredAuth(rawJSON); err == nil && isJuiceFile && juice.KeyFingerprint(parsed.APIKey) == fp {
+			parsed, isJuiceFile, pErr := juice.ParseStoredAuth(rawJSON)
+			if isJuiceFile && pErr != nil {
+				if parsed.APIKey != "" && juice.KeyFingerprint(parsed.APIKey) == fp {
+					lookupErr = fmt.Errorf("existing Juice auth file for this key has invalid proxy configuration: %w", pErr)
+					return errStopWalk
+				}
+				lookupErr = fmt.Errorf("existing Juice auth file on disk is invalid: %w", pErr)
+				return errStopWalk
+			}
+			if isJuiceFile && juice.KeyFingerprint(parsed.APIKey) == fp {
 				if p := strings.TrimSpace(parsed.ProxyURL); p != "" {
-					return p, nil
+					foundProxy = p
+					return errStopWalk
 				}
 			}
+			return nil
+		})
+		if lookupErr != nil {
+			return "", lookupErr
+		}
+		if walkErr != nil {
+			return "", fmt.Errorf("unable to scan auth directory for proxy lookup: %w", walkErr)
+		}
+		if foundProxy != "" {
+			return foundProxy, nil
 		}
 	}
 	return "", nil

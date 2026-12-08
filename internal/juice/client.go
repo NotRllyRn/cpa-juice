@@ -874,7 +874,7 @@ func (c *Client) CancelGeneration(ctx context.Context, apiKey, id string) (Gener
 
 // CancelBestEffort attempts to cancel an in-flight generation and reports
 // whether Juice confirmed the job is in a terminal state (2xx with matching
-// job ID and terminal status, or 404/409).
+// job ID and terminal status, or 404).
 func (c *Client) CancelBestEffort(apiKey, id string) bool {
 	if id == "" || apiKey == "" || !generationIDPattern.MatchString(id) {
 		return false
@@ -887,14 +887,14 @@ func (c *Client) CancelBestEffort(apiKey, id string) bool {
 			return false
 		}
 		switch gen.Status {
-		case "canceled", "cancelled", "completed", "failed":
+		case "canceled", "cancelled", "completed", "failed", "deleted":
 			return true
 		default:
 			return false
 		}
 	}
 	var apiErr *APIError
-	if errors.As(err, &apiErr) && (apiErr.HTTPStatus == http.StatusNotFound || apiErr.HTTPStatus == http.StatusConflict) {
+	if errors.As(err, &apiErr) && apiErr.HTTPStatus == http.StatusNotFound {
 		return true
 	}
 	return false
