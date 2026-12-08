@@ -472,6 +472,14 @@ func (a *application) handleAuthParse(raw []byte) []byte {
 	fp := juice.KeyFingerprint(stored.APIKey)
 	rawHash := canonicalJSONHash(req.RawJSON)
 
+	// Populate AuthData.Metadata with all non-secret fields from the auth JSON
+	// so CPA runtime overrides (request_retry, prefix, excluded_models, etc.)
+	// take effect without exposing the raw api_key in Metadata.
+	meta := make(map[string]any)
+	_ = json.Unmarshal(req.RawJSON, &meta)
+	delete(meta, "api_key")
+	meta["key_prefix"] = juice.SanitizeKeyPrefix(stored.APIKey)
+
 	return okEnvelope(pluginapi.AuthParseResponse{
 		Handled: true,
 		Auth: pluginapi.AuthData{
@@ -481,9 +489,7 @@ func (a *application) handleAuthParse(raw []byte) []byte {
 			ProxyURL:    stored.ProxyURL,
 			Disabled:    stored.Disabled,
 			StorageJSON: storageBytes,
-			Metadata: map[string]any{
-				"key_prefix": juice.SanitizeKeyPrefix(stored.APIKey),
-			},
+			Metadata:    meta,
 			Attributes: map[string]string{
 				"key_prefix":      juice.SanitizeKeyPrefix(stored.APIKey),
 				"api_key":         fp,
@@ -522,8 +528,8 @@ func readRegularFileLimited(path string, maxBytes int64) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	if !os.SameFile(fi, afterInfo) {
-		return nil, fmt.Errorf("file replaced while reading: %s", path)
+	if !os.SameFile(fi, afterInfo) || fi.Size() != afterInfo.Size() || !fi.ModTime().Equal(afterInfo.ModTime()) {
+		return nil, fmt.Errorf("file changed while reading: %s", path)
 	}
 	return data, nil
 }
@@ -550,6 +556,19 @@ func normalizeDirPath(dir string) string {
 		return filepath.Clean(abs)
 	}
 	return filepath.Clean(d)
+}
+
+func isPathWithinDir(filePath, rootDir string) bool {
+	absFile := normalizeDirPath(filePath)
+	absRoot := normalizeDirPath(rootDir)
+	if absFile == "" || absRoot == "" {
+		return false
+	}
+	rel, err := filepath.Rel(absRoot, absFile)
+	if err != nil || rel == "" || rel == "." || rel == ".." {
+		return false
+	}
+	return !strings.HasPrefix(rel, ".."+string(filepath.Separator))
 }
 
 func jsonBytesEqual(a, b []byte) bool {
@@ -651,6 +670,15 @@ func (a *application) handleAuthRefresh(raw []byte) []byte {
 			Code:       pluginabi.ErrorCodeRequestScoped,
 			Message:    err.Error(),
 			HTTPStatus: http.StatusBadRequest,
+		})
+	}
+	// Pre-validate on-disk file BEFORE touching tracker state so a refresh for
+	// an untracked, already-deleted or edited credential never inserts it into the pool.
+	if _, diskErr := a.verifyRefreshDiskUnchanged(req.AuthID, req.Attributes, req.StorageJSON); diskErr != nil {
+		return errorEnvelope(&pluginabi.Error{
+			Code:       pluginabi.ErrorCodeRequestScoped,
+			Message:    diskErr.Error(),
+			HTTPStatus: http.StatusConflict,
 		})
 	}
 	fp := juice.KeyFingerprint(apiKey)
@@ -1608,10 +1636,18 @@ func (a *application) handleAddAccount(baseCtx context.Context, body []byte) []b
 	}
 
 	_, cachedDir := a.getCachedHostInfo()
+	normCachedDir := normalizeDirPath(cachedDir)
 	var liveAuthDir string
 	for _, f := range listResp.Files {
-		if liveAuthDir == "" && strings.TrimSpace(f.Path) != "" {
-			liveAuthDir = filepath.Dir(f.Path)
+		if p := strings.TrimSpace(f.Path); p != "" {
+			if normCachedDir != "" && !isPathWithinDir(p, normCachedDir) {
+				return mgmtJSON(http.StatusConflict, map[string]string{
+					"error": "CPA auth directory transition in progress; retry",
+				})
+			}
+			if liveAuthDir == "" {
+				liveAuthDir = normalizeDirPath(filepath.Dir(p))
+			}
 		}
 		isJuice := strings.EqualFold(f.Provider, juice.ProviderID) || strings.EqualFold(f.Type, juice.ProviderID)
 		if isJuice {
@@ -1651,14 +1687,9 @@ func (a *application) handleAddAccount(baseCtx context.Context, body []byte) []b
 		}
 	}
 
-	if cachedDir != "" && liveAuthDir != "" && normalizeDirPath(cachedDir) != normalizeDirPath(liveAuthDir) {
-		return mgmtJSON(http.StatusConflict, map[string]string{
-			"error": "CPA auth directory transition in progress; retry",
-		})
-	}
-	authDir := normalizeDirPath(cachedDir)
+	authDir := normCachedDir
 	if authDir == "" {
-		authDir = normalizeDirPath(liveAuthDir)
+		authDir = liveAuthDir
 	}
 	if authDir == "" {
 		return mgmtJSON(http.StatusServiceUnavailable, map[string]string{
@@ -1728,10 +1759,9 @@ func (a *application) handleAddAccount(baseCtx context.Context, body []byte) []b
 	if err := a.host(pluginabi.MethodHostAuthList, struct{}{}, &prePublishList); err == nil {
 		for _, f := range prePublishList.Files {
 			if p := strings.TrimSpace(f.Path); p != "" {
-				if normalizeDirPath(filepath.Dir(p)) != authDir {
+				if !isPathWithinDir(p, authDir) {
 					return mgmtJSON(http.StatusConflict, map[string]string{"error": "CPA auth directory changed while saving account; retry"})
 				}
-				break
 			}
 		}
 	}

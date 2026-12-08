@@ -617,10 +617,10 @@ func (t *Tracker) ReleaseReservation(authID, resID string, fence WriteFence, fin
 		if finishedAt.After(rec.watermark) {
 			rec.watermark = finishedAt
 		}
-		// Only debit if the last snapshot was taken BEFORE acceptance (so the server
-		// hadn't already deducted/held the job's cost in that snapshot).
+		// Only debit if the last snapshot was taken BEFORE create started (so the
+		// server could not have already deducted/held the job's cost in that snapshot).
 		if rec.state.State != StateUnknown && !rec.state.BillingExempt &&
-			(rec.state.LastCheckedAt.IsZero() || rec.state.LastCheckedAt.Before(entry.acceptedAt)) {
+			(rec.state.LastCheckedAt.IsZero() || rec.state.LastCheckedAt.Before(entry.startedAt)) {
 			cost := rec.state.EstimatedPerDesignUSD
 			if cost <= 0 {
 				cost = 0.60
@@ -630,7 +630,9 @@ func (t *Tracker) ReleaseReservation(authID, resID string, fence WriteFence, fin
 			}
 			rec.state.AvailableUSD = roundCents(math.Max(0, rec.state.AvailableUSD-cost))
 			rec.state.BalanceUSD = roundCents(math.Max(0, rec.state.BalanceUSD-cost))
-			if rec.state.DesignsLeft <= 0 {
+			if rec.state.DesignsLeft <= 0 &&
+				rec.state.State != StateUnauthorized &&
+				rec.state.State != StateDisabled {
 				rec.state.State = StateExhausted
 				rec.state.CooldownUntil = finishedAt.Add(t.cfg.ExhaustedCooldown())
 			}
@@ -910,7 +912,7 @@ func (t *Tracker) effectiveStateLocked(rec *accountRecord, now time.Time) Accoun
 			continue
 		}
 		activeCount++
-		if entry.acceptedAt.IsZero() || rec.state.LastCheckedAt.IsZero() || !entry.acceptedAt.Before(rec.state.LastCheckedAt) {
+		if rec.state.LastCheckedAt.IsZero() || rec.state.LastCheckedAt.Before(entry.startedAt) {
 			uncounted++
 		}
 	}

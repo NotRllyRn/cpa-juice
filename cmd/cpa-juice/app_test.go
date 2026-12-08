@@ -1015,4 +1015,102 @@ func TestRound13FreshRefreshRelativeAuthDirSymlinkReadAndNoMutateOn409(t *testin
 			t.Fatalf("normalizeDirPath mismatch: rel=%q abs=%q", normalizeDirPath(relDir), normalizeDirPath(dir))
 		}
 	}
+
+	// 5. Rejected auth.refresh for an untracked deleted file must NOT insert it into pool summary.
+	if sum := a.tracker.Summary(time.Now()); sum.TotalAccounts != 1 {
+		t.Fatalf("expected only fresh.json in pool summary (not gone.json), got %+v", sum)
+	}
+
+	// 6. auth.parse preserves request_retry=0 in AuthData.Metadata without exposing api_key.
+	retryEnv := callApp(t, a, pluginabi.MethodAuthParse, pluginapi.AuthParseRequest{
+		FileName: "retry.json",
+		Provider: "juice",
+		RawJSON:  []byte(`{"type":"juice","api_key":"ms_live_retry_key_1234567","request_retry":0}`),
+	})
+	var rResp pluginapi.AuthParseResponse
+	if !retryEnv.OK || json.Unmarshal(retryEnv.Result, &rResp) != nil {
+		t.Fatalf("auth.parse failed: %+v", retryEnv.Error)
+	}
+	if rResp.Auth.Metadata["request_retry"] != float64(0) {
+		t.Fatalf("expected request_retry=0 in AuthData.Metadata, got %+v", rResp.Auth.Metadata)
+	}
+	if _, leaked := rResp.Auth.Metadata["api_key"]; leaked {
+		t.Fatal("api_key leaked into AuthData.Metadata")
+	}
+
+	// 7. Nested auth file under auth-dir root must NOT block adding new Juice keys.
+	nestedDir := filepath.Join(dir, "team")
+	if err := os.MkdirAll(nestedDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	aNested := newApplication(func(method string, payload any, dst any) error {
+		if method == pluginabi.MethodHostAuthList {
+			return json.Unmarshal([]byte(`{"files":[{"id":"team/a.json","name":"a.json","provider":"openai","path":"`+filepath.Join(nestedDir, "a.json")+`"}]}`), dst)
+		}
+		return nil
+	})
+	defer aNested.stop()
+	_ = callApp(t, aNested, pluginabi.MethodPluginRegister, map[string]any{
+		"schema_version": pluginabi.SchemaVersion,
+		"config_yaml":    []byte("enabled: true\nbase_url: " + srv.URL + "\n"),
+	})
+	_ = callApp(t, aNested, pluginabi.MethodModelStatic, pluginapi.StaticModelRequest{
+		Host: pluginapi.HostConfigSummary{AuthDir: dir},
+	})
+	addEnv := callApp(t, aNested, pluginabi.MethodManagementHandle, pluginapi.ManagementRequest{
+		Method: http.MethodPost,
+		Path:   "/v0/management/cpa-juice/accounts",
+		Body:   []byte(`{"api_key":"ms_live_nested_ok_1234567"}`),
+	})
+	var mrAdd pluginapi.ManagementResponse
+	_ = json.Unmarshal(addEnv.Result, &mrAdd)
+	if mrAdd.StatusCode != http.StatusCreated {
+		t.Fatalf("expected 201 when existing credential is in nested subdir, got %d: %s", mrAdd.StatusCode, string(mrAdd.Body))
+	}
+
+	// 8. ReleaseReservation must NOT overwrite StateUnauthorized with StateExhausted,
+	// and snapshot taken after create started must NOT be double-debited on release.
+	tr := juice.NewTracker(juice.DefaultConfig())
+	now := time.Now()
+	maxJobs := 12
+	_, f1, _ := tr.BeginObservation("u.json", "fp-u", now)
+	tr.RecordAccount("u.json", "u", "ms_live_u...", "fp-u", juice.AccountSnapshot{
+		Enabled: true, Limits: juice.AccountLimits{MaxActiveJobs: &maxJobs},
+		Credits: juice.AccountCredits{AvailableUSD: 0.6, BalanceUSD: 0.6, EstimatedPerDesignUSD: 0.6, DesignsLeft: 1},
+	}, f1, now)
+	if !tr.TryReserve("u.json", "r1", f1, now.Add(time.Second)) {
+		t.Fatal("expected TryReserve to succeed")
+	}
+	tr.MarkReservationAccepted("u.json", "r1", f1, now.Add(2*time.Second))
+	_, fErr, _ := tr.BeginObservation("u.json", "fp-u", now.Add(3*time.Second))
+	tr.RecordAPIError("u.json", "fp-u", &juice.APIError{HTTPStatus: 401, Code: "UNAUTHORIZED", WireCode: "UNAUTHORIZED", Message: "revoked"}, fErr, now.Add(3*time.Second))
+	tr.ReleaseReservation("u.json", "r1", f1, now.Add(4*time.Second))
+	if st, _ := tr.Get("u.json", now.Add(4*time.Second)); st.State != juice.StateUnauthorized {
+		t.Fatalf("ReleaseReservation overwrote StateUnauthorized with %s", st.State)
+	}
+
+	// Slow create: snapshot taken at t+2s (after create started at t+1s, before acceptedAt at t+3s) must NOT double-count or double-debit.
+	_, f2, _ := tr.BeginObservation("slow.json", "fp-s", now)
+	tr.RecordAccount("slow.json", "slow", "ms_live_s...", "fp-s", juice.AccountSnapshot{
+		Enabled: true, Limits: juice.AccountLimits{MaxActiveJobs: &maxJobs},
+		Credits: juice.AccountCredits{AvailableUSD: 1.2, BalanceUSD: 1.2, EstimatedPerDesignUSD: 0.6, DesignsLeft: 2},
+	}, f2, now)
+	if !tr.TryReserve("slow.json", "r-slow", f2, now.Add(time.Second)) {
+		t.Fatal("expected TryReserve slow to succeed")
+	}
+	// Quota snapshot taken at t+2s already includes the hold (1 design left).
+	_, fMid, _ := tr.BeginObservation("slow.json", "fp-s", now.Add(2*time.Second))
+	tr.RecordAccount("slow.json", "slow", "ms_live_s...", "fp-s", juice.AccountSnapshot{
+		Enabled: true, ActiveJobs: 1, Limits: juice.AccountLimits{MaxActiveJobs: &maxJobs},
+		Credits: juice.AccountCredits{AvailableUSD: 0.6, BalanceUSD: 1.2, HeldUSD: 0.6, InFlightDesigns: 1, EstimatedPerDesignUSD: 0.6, DesignsLeft: 1},
+	}, fMid, now.Add(2*time.Second))
+	// Create response arrives late at t+3s.
+	tr.MarkReservationAccepted("slow.json", "r-slow", f2, now.Add(3*time.Second))
+	if st, _ := tr.Get("slow.json", now.Add(3*time.Second)); st.DesignsLeft != 1 {
+		t.Fatalf("slow create double-counted job while in-flight: DesignsLeft=%d", st.DesignsLeft)
+	}
+	tr.ReleaseReservation("slow.json", "r-slow", f2, now.Add(4*time.Second))
+	if st, _ := tr.Get("slow.json", now.Add(4*time.Second)); st.DesignsLeft != 1 {
+		t.Fatalf("slow create double-debited job on release: DesignsLeft=%d", st.DesignsLeft)
+	}
 }
