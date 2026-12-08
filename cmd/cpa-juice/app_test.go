@@ -1114,3 +1114,156 @@ func TestRound13FreshRefreshRelativeAuthDirSymlinkReadAndNoMutateOn409(t *testin
 		t.Fatalf("slow create double-debited job on release: DesignsLeft=%d", st.DesignsLeft)
 	}
 }
+
+func TestRound15AliasStripPendingSlotMidDeleteHoldPreserveAndNestedName(t *testing.T) {
+	// 1. auth.parse must strip api-key / apikey aliases from AuthData.Metadata so CPA cannot overlay a different key.
+	a := newApplication(func(method string, payload any, dst any) error { return nil })
+	defer a.stop()
+	pEnv := callApp(t, a, pluginabi.MethodAuthParse, pluginapi.AuthParseRequest{
+		FileName: "alias.json",
+		Provider: "juice",
+		RawJSON:  []byte(`{"type":"juice","api_key":"ms_live_real_key_A_123456","api-key":"ms_live_wrong_key_B_9999","apikey":"ms_live_wrong_key_C_9999","request_retry":2}`),
+	})
+	var pResp pluginapi.AuthParseResponse
+	if !pEnv.OK || json.Unmarshal(pEnv.Result, &pResp) != nil {
+		t.Fatalf("auth.parse failed: %+v", pEnv.Error)
+	}
+	for _, forbidden := range []string{"api_key", "api-key", "apikey"} {
+		if _, found := pResp.Auth.Metadata[forbidden]; found {
+			t.Fatalf("credential alias %q leaked into AuthData.Metadata: %+v", forbidden, pResp.Auth.Metadata)
+		}
+	}
+	if pResp.Auth.Metadata["request_retry"] != float64(2) {
+		t.Fatalf("expected request_retry=2 preserved, got %+v", pResp.Auth.Metadata)
+	}
+
+	// 2. Mid-create quota refresh (before acceptance, 0 in-flight) must NOT reopen a reserved slot or skip debit on release.
+	tr := juice.NewTracker(juice.DefaultConfig())
+	now := time.Now()
+	maxJobs := 12
+	_, f1, _ := tr.BeginObservation("slot.json", "fp-1", now)
+	tr.RecordAccount("slot.json", "slot", "ms_live_1...", "fp-1", juice.AccountSnapshot{
+		Enabled: true, Limits: juice.AccountLimits{MaxActiveJobs: &maxJobs},
+		Credits: juice.AccountCredits{AvailableUSD: 0.6, BalanceUSD: 0.6, EstimatedPerDesignUSD: 0.6, DesignsLeft: 1},
+	}, f1, now)
+	if !tr.TryReserve("slot.json", "rA", f1, now.Add(time.Second)) {
+		t.Fatal("expected TryReserve rA to succeed")
+	}
+	// Quota refresh arrives before Juice accepts rA (ActiveJobs=0, InFlightDesigns=0, DesignsLeft=1).
+	_, fQ, _ := tr.BeginObservation("slot.json", "fp-1", now.Add(2*time.Second))
+	tr.RecordAccount("slot.json", "slot", "ms_live_1...", "fp-1", juice.AccountSnapshot{
+		Enabled: true, ActiveJobs: 0, Limits: juice.AccountLimits{MaxActiveJobs: &maxJobs},
+		Credits: juice.AccountCredits{AvailableUSD: 0.6, BalanceUSD: 0.6, EstimatedPerDesignUSD: 0.6, DesignsLeft: 1},
+	}, fQ, now.Add(2*time.Second))
+	// rB must NOT be able to reserve the same slot!
+	if tr.TryReserve("slot.json", "rB", f1, now.Add(3*time.Second)) {
+		t.Fatal("mid-create quota refresh reopened reserved slot for rB")
+	}
+	tr.MarkReservationAccepted("slot.json", "rA", f1, now.Add(4*time.Second))
+	tr.ReleaseReservation("slot.json", "rA", f1, now.Add(5*time.Second))
+	if st, _ := tr.Get("slot.json", now.Add(5*time.Second)); st.DesignsLeft != 0 {
+		t.Fatalf("expected rA release to debit DesignsLeft to 0, got %d", st.DesignsLeft)
+	}
+
+	// 3. ReleaseReservation must NOT overwrite StateHeld with StateExhausted.
+	_, fH, _ := tr.BeginObservation("held.json", "fp-h", now)
+	tr.RecordAccount("held.json", "held", "ms_live_h...", "fp-h", juice.AccountSnapshot{
+		Enabled: true, Limits: juice.AccountLimits{MaxActiveJobs: &maxJobs},
+		Credits: juice.AccountCredits{AvailableUSD: 1.2, BalanceUSD: 1.2, EstimatedPerDesignUSD: 0.6, DesignsLeft: 2},
+	}, fH, now)
+	if !tr.TryReserve("held.json", "rH", fH, now.Add(time.Second)) {
+		t.Fatal("expected TryReserve rH to succeed")
+	}
+	tr.MarkReservationAccepted("held.json", "rH", fH, now.Add(2*time.Second))
+	bal, inf, est := 1.2, 2, 0.6
+	_, f402, _ := tr.BeginObservation("held.json", "fp-h", now.Add(3*time.Second))
+	tr.RecordAPIError("held.json", "fp-h", &juice.APIError{
+		HTTPStatus: 402, Code: "INSUFFICIENT_FUNDS", WireCode: "INSUFFICIENT_FUNDS",
+		Details: &juice.ErrorDetails{BalanceUSD: &bal, InFlightDesigns: &inf, EstimatedPerDesignUSD: &est},
+	}, f402, now.Add(3*time.Second))
+	tr.ReleaseReservation("held.json", "rH", fH, now.Add(4*time.Second))
+	if st, _ := tr.Get("held.json", now.Add(4*time.Second)); st.State != juice.StateHeld {
+		t.Fatalf("ReleaseReservation overwrote StateHeld with %s", st.State)
+	}
+
+	// 4. Deleting an untracked file DURING auth.refresh GetAccount must return 409 and leave pool empty.
+	inGet := make(chan struct{})
+	releaseGet := make(chan struct{})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case <-inGet:
+		default:
+			close(inGet)
+			<-releaseGet
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"jsonrpc":"2.0","id":1,"result":{"structuredContent":{"auth":{"type":"api_key","id":"k_mid","name":"mid","prefix":"ms_live_mid"},"enabled":true,"active_jobs":0,"limits":{"max_active_jobs":12},"credits":{"available_usd":3,"balance_usd":3,"held_usd":0,"in_flight_designs":0,"estimated_per_design_usd":0.6,"designs_left":5,"billing_exempt":false}}}}`))
+	}))
+	defer srv.Close()
+
+	dir := t.TempDir()
+	midPath := filepath.Join(dir, "mid.json")
+	midJSON := []byte(`{"type":"juice","api_key":"ms_live_mid_del_key_12345"}`)
+	if err := os.WriteFile(midPath, midJSON, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	aMid := newApplication(func(method string, payload any, dst any) error { return nil })
+	defer aMid.stop()
+	_ = callApp(t, aMid, pluginabi.MethodPluginRegister, map[string]any{
+		"schema_version": pluginabi.SchemaVersion,
+		"config_yaml":    []byte("enabled: true\nbase_url: " + srv.URL + "\n"),
+	})
+	refCh := make(chan pluginabi.Envelope, 1)
+	go func() {
+		refCh <- callApp(t, aMid, pluginabi.MethodAuthRefresh, pluginapi.AuthRefreshRequest{
+			AuthID:       "mid.json",
+			AuthProvider: "juice",
+			StorageJSON:  midJSON,
+			Attributes:   map[string]string{"path": midPath},
+		})
+	}()
+	<-inGet
+	_ = os.Remove(midPath)
+	close(releaseGet)
+	midEnv := <-refCh
+	if midEnv.OK || midEnv.Error == nil || midEnv.Error.HTTPStatus != http.StatusConflict {
+		t.Fatalf("expected 409 when file deleted mid-refresh, got ok=%v err=%+v", midEnv.OK, midEnv.Error)
+	}
+	if sum := aMid.tracker.Summary(time.Now()); sum.TotalAccounts != 0 {
+		t.Fatalf("deleted mid-refresh account leaked into pool: %+v", sum)
+	}
+
+	// 5. Nested auth file with same basename (team/juice-k_mid.json) must NOT conflict with root juice-k_mid.json.
+	teamDir := filepath.Join(dir, "team")
+	if err := os.MkdirAll(teamDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	nestedPath := filepath.Join(teamDir, "juice-k_mid.json")
+	if err := os.WriteFile(nestedPath, []byte(`{"type":"openai","api_key":"sk-other"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	aNest := newApplication(func(method string, payload any, dst any) error {
+		if method == pluginabi.MethodHostAuthList {
+			return json.Unmarshal([]byte(`{"files":[{"id":"team/juice-k_mid.json","name":"juice-k_mid.json","provider":"openai","path":"`+nestedPath+`"}]}`), dst)
+		}
+		return nil
+	})
+	defer aNest.stop()
+	_ = callApp(t, aNest, pluginabi.MethodPluginRegister, map[string]any{
+		"schema_version": pluginabi.SchemaVersion,
+		"config_yaml":    []byte("enabled: true\nbase_url: " + srv.URL + "\n"),
+	})
+	_ = callApp(t, aNest, pluginabi.MethodModelStatic, pluginapi.StaticModelRequest{
+		Host: pluginapi.HostConfigSummary{AuthDir: dir},
+	})
+	addEnv := callApp(t, aNest, pluginabi.MethodManagementHandle, pluginapi.ManagementRequest{
+		Method: http.MethodPost,
+		Path:   "/v0/management/cpa-juice/accounts",
+		Body:   []byte(`{"api_key":"ms_live_root_ok_key_12345"}`),
+	})
+	var mr pluginapi.ManagementResponse
+	_ = json.Unmarshal(addEnv.Result, &mr)
+	if mr.StatusCode != http.StatusCreated {
+		t.Fatalf("nested same-basename file caused false 409 for root target: %d %s", mr.StatusCode, string(mr.Body))
+	}
+}

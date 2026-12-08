@@ -474,10 +474,16 @@ func (a *application) handleAuthParse(raw []byte) []byte {
 
 	// Populate AuthData.Metadata with all non-secret fields from the auth JSON
 	// so CPA runtime overrides (request_retry, prefix, excluded_models, etc.)
-	// take effect without exposing the raw api_key in Metadata.
+	// take effect without exposing or allowing CPA metadata normalization to
+	// overlay api_key / api-key credential aliases onto StorageJSON.
 	meta := make(map[string]any)
 	_ = json.Unmarshal(req.RawJSON, &meta)
-	delete(meta, "api_key")
+	for k := range meta {
+		lk := strings.ToLower(strings.TrimSpace(k))
+		if lk == "api_key" || lk == "api-key" || lk == "apikey" {
+			delete(meta, k)
+		}
+	}
 	meta["key_prefix"] = juice.SanitizeKeyPrefix(stored.APIKey)
 
 	return okEnvelope(pluginapi.AuthParseResponse{
@@ -683,20 +689,19 @@ func (a *application) handleAuthRefresh(raw []byte) []byte {
 	}
 	fp := juice.KeyFingerprint(apiKey)
 	prefix := juice.SanitizeKeyPrefix(apiKey)
-	cfg, fence, matched := a.tracker.BeginObservation(req.AuthID, fp, a.now())
-	if !matched && a.verifyCommittedKey(req.AuthID, fp) {
-		if adoptedCfg, adoptedFence, adopted := a.tracker.AdoptVerifiedKey(req.AuthID, fp, fence, a.now()); adopted {
-			cfg = adoptedCfg
-			fence = adoptedFence
-			matched = true
-		}
-	}
+	// Use read-only PeekObservation before GetAccount so a later 409 disk check
+	// never leaves an untracked deleted account inserted in the pool.
+	cfg, fence, matched := a.tracker.PeekObservation(req.AuthID, fp, a.now())
+	needsAdopt := false
 	if !matched {
-		return errorEnvelope(&pluginabi.Error{
-			Code:       pluginabi.ErrorCodeRequestScoped,
-			Message:    "auth refresh superseded by newer or deleted credential",
-			HTTPStatus: http.StatusConflict,
-		})
+		if !a.verifyCommittedKey(req.AuthID, fp) {
+			return errorEnvelope(&pluginabi.Error{
+				Code:       pluginabi.ErrorCodeRequestScoped,
+				Message:    "auth refresh superseded by newer or deleted credential",
+				HTTPStatus: http.StatusConflict,
+			})
+		}
+		needsAdopt = true
 	}
 	_ = cfgGate
 
@@ -721,6 +726,18 @@ func (a *application) handleAuthRefresh(raw []byte) []byte {
 			Message:    diskErr.Error(),
 			HTTPStatus: http.StatusConflict,
 		})
+	}
+	if needsAdopt {
+		adoptedCfg, adoptedFence, adopted := a.tracker.AdoptVerifiedKey(req.AuthID, fp, fence, a.now())
+		if !adopted {
+			return errorEnvelope(&pluginabi.Error{
+				Code:       pluginabi.ErrorCodeRequestScoped,
+				Message:    "auth refresh superseded by newer or deleted credential",
+				HTTPStatus: http.StatusConflict,
+			})
+		}
+		cfg = adoptedCfg
+		fence = adoptedFence
 	}
 	if err != nil {
 		var apiErr *juice.APIError
@@ -1680,10 +1697,22 @@ func (a *application) handleAddAccount(baseCtx context.Context, body []byte) []b
 				}
 			}
 		}
-		if strings.EqualFold(f.Name, fileName) && !input.Replace {
-			return mgmtJSON(http.StatusConflict, map[string]string{
-				"error": fmt.Sprintf("auth file %s already exists; set replace=true to overwrite", fileName),
-			})
+		if !input.Replace {
+			targetDir := normCachedDir
+			if targetDir == "" {
+				targetDir = liveAuthDir
+			}
+			sameTarget := false
+			if targetDir != "" && strings.TrimSpace(f.Path) != "" {
+				sameTarget = normalizeDirPath(f.Path) == normalizeDirPath(filepath.Join(targetDir, fileName))
+			} else if strings.TrimSpace(f.Path) == "" {
+				sameTarget = strings.EqualFold(f.Name, fileName)
+			}
+			if sameTarget {
+				return mgmtJSON(http.StatusConflict, map[string]string{
+					"error": fmt.Sprintf("auth file %s already exists; set replace=true to overwrite", fileName),
+				})
+			}
 		}
 	}
 
@@ -1792,6 +1821,7 @@ func (a *application) handleAddAccount(baseCtx context.Context, body []byte) []b
 	if publishErr == nil {
 		if _, authFence, adopted := a.tracker.AdoptVerifiedKey(fileName, fp, preFence, a.now()); adopted {
 			authFence.Epoch = origEpoch
+			authFence.CheckedAt = reqStartedAt
 			st, _ = a.tracker.RecordAccount(fileName, label, prefix, fp, snap, authFence, a.now())
 			a.tracker.MarkPendingRegistration(fileName, a.now().Add(15*time.Second))
 		} else {

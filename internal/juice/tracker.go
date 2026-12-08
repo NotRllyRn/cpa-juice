@@ -97,6 +97,7 @@ type WriteFence struct {
 	ListSeq           uint64
 	ObservedTombstone bool
 	StartedAt         time.Time
+	CheckedAt         time.Time // optional observation timestamp for LastCheckedAt when earlier than StartedAt
 }
 
 type Tracker struct {
@@ -212,6 +213,46 @@ func (t *Tracker) IsCurrentKey(authID, fingerprint string, expectedEpoch uint64)
 		return false
 	}
 	return fingerprint != "" && rec.keyFingerprint == fingerprint
+}
+
+// PeekObservation captures (Config, WriteFence, matched) WITHOUT creating or
+// mutating any account record. Use when a subsequent validation step (such as
+// an on-disk file check) may reject the request before touching pool state.
+func (t *Tracker) PeekObservation(authID, fingerprint string, now time.Time) (Config, WriteFence, bool) {
+	t.mu.RLock()
+	defer t.mu.RUnlock()
+	rec, exists := t.accounts[authID]
+	if !exists {
+		if tombSeq, deleted := t.tombstones[authID]; deleted {
+			return t.cfg, WriteFence{
+				Epoch:             t.epoch,
+				CredVersion:       0,
+				PruneSeq:          tombSeq - 1,
+				ObservedTombstone: true,
+				StartedAt:         now,
+			}, false
+		}
+		return t.cfg, WriteFence{
+			Epoch:       t.epoch,
+			CredVersion: 0,
+			PruneSeq:    t.pruneSeq,
+			StartedAt:   now,
+		}, true
+	}
+	if fingerprint != "" && rec.keyFingerprint != "" && rec.keyFingerprint != fingerprint {
+		return t.cfg, WriteFence{
+			Epoch:       t.epoch,
+			CredVersion: rec.credVersion,
+			PruneSeq:    t.pruneSeq,
+			StartedAt:   now,
+		}, false
+	}
+	return t.cfg, WriteFence{
+		Epoch:       t.epoch,
+		CredVersion: rec.credVersion,
+		PruneSeq:    t.pruneSeq,
+		StartedAt:   now,
+	}, true
 }
 
 // BeginObservation captures (Config, WriteFence) for an execution or quota read.
@@ -406,7 +447,11 @@ func (t *Tracker) RecordAccount(authID, label, keyPrefix, fingerprint string, sn
 	} else {
 		st.MaxActiveJobs = 0
 	}
-	st.LastCheckedAt = startedAt
+	if !fence.CheckedAt.IsZero() && fence.CheckedAt.Before(startedAt) {
+		st.LastCheckedAt = fence.CheckedAt
+	} else {
+		st.LastCheckedAt = startedAt
+	}
 	st.LastError = ""
 	st.CooldownUntil = time.Time{}
 
@@ -617,10 +662,14 @@ func (t *Tracker) ReleaseReservation(authID, resID string, fence WriteFence, fin
 		if finishedAt.After(rec.watermark) {
 			rec.watermark = finishedAt
 		}
-		// Only debit if the last snapshot was taken BEFORE create started (so the
-		// server could not have already deducted/held the job's cost in that snapshot).
-		if rec.state.State != StateUnknown && !rec.state.BillingExempt &&
-			(rec.state.LastCheckedAt.IsZero() || rec.state.LastCheckedAt.Before(entry.startedAt)) {
+		// Only debit if the last snapshot was taken BEFORE create started, OR if
+		// a mid-create snapshot showed zero in-flight jobs/designs (proving it did
+		// not already include this job's hold). Never overwrite non-available states
+		// such as StateHeld, StateConcurrencyLimited, StateUnauthorized, or StateDisabled.
+		snapshotCoversJob := !rec.state.LastCheckedAt.IsZero() &&
+			!rec.state.LastCheckedAt.Before(entry.startedAt) &&
+			(rec.state.ActiveJobs > 0 || rec.state.InFlightDesigns > 0)
+		if rec.state.State != StateUnknown && !rec.state.BillingExempt && !snapshotCoversJob {
 			cost := rec.state.EstimatedPerDesignUSD
 			if cost <= 0 {
 				cost = 0.60
@@ -630,9 +679,7 @@ func (t *Tracker) ReleaseReservation(authID, resID string, fence WriteFence, fin
 			}
 			rec.state.AvailableUSD = roundCents(math.Max(0, rec.state.AvailableUSD-cost))
 			rec.state.BalanceUSD = roundCents(math.Max(0, rec.state.BalanceUSD-cost))
-			if rec.state.DesignsLeft <= 0 &&
-				rec.state.State != StateUnauthorized &&
-				rec.state.State != StateDisabled {
+			if rec.state.DesignsLeft <= 0 && rec.state.State == StateAvailable {
 				rec.state.State = StateExhausted
 				rec.state.CooldownUntil = finishedAt.Add(t.cfg.ExhaustedCooldown())
 			}
@@ -912,7 +959,9 @@ func (t *Tracker) effectiveStateLocked(rec *accountRecord, now time.Time) Accoun
 			continue
 		}
 		activeCount++
-		if rec.state.LastCheckedAt.IsZero() || rec.state.LastCheckedAt.Before(entry.startedAt) {
+		if entry.acceptedAt.IsZero() || rec.state.LastCheckedAt.IsZero() ||
+			rec.state.LastCheckedAt.Before(entry.startedAt) ||
+			(rec.state.ActiveJobs == 0 && rec.state.InFlightDesigns == 0) {
 			uncounted++
 		}
 	}
