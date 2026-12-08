@@ -44,14 +44,15 @@ type openAIChatRequest struct {
 	JuiceReferenceIDs []string          `json:"juice_reference_ids,omitempty"`
 }
 
-// openAIMessage uses pointer raw fields for tool_calls, function_call, and
-// tool_call_id so explicit presence (even empty/null) is detected and rejected.
+// openAIMessage uses value json.RawMessage fields for tool_calls, function_call,
+// and tool_call_id so explicit presence (including null, [], or "") is detected
+// and rejected (absent keys remain len==0).
 type openAIMessage struct {
-	Role         string           `json:"role"`
-	Content      json.RawMessage  `json:"content"`
-	ToolCalls    *json.RawMessage `json:"tool_calls,omitempty"`
-	FunctionCall *json.RawMessage `json:"function_call,omitempty"`
-	ToolCallID   *json.RawMessage `json:"tool_call_id,omitempty"`
+	Role         string          `json:"role"`
+	Content      json.RawMessage `json:"content"`
+	ToolCalls    json.RawMessage `json:"tool_calls,omitempty"`
+	FunctionCall json.RawMessage `json:"function_call,omitempty"`
+	ToolCallID   json.RawMessage `json:"tool_call_id,omitempty"`
 }
 
 type openAIContentPart struct {
@@ -120,10 +121,10 @@ func ParseChatRequest(raw []byte, fallbackModel string) (ChatParams, error) {
 		default:
 			return ChatParams{}, fmt.Errorf("unsupported message role %q", msg.Role)
 		}
-		if msg.ToolCalls != nil || msg.ToolCallID != nil {
+		if len(msg.ToolCalls) > 0 || len(msg.ToolCallID) > 0 {
 			return ChatParams{}, errors.New("juice does not support tool_calls or tool_call_id fields")
 		}
-		if msg.FunctionCall != nil {
+		if len(msg.FunctionCall) > 0 {
 			return ChatParams{}, errors.New("juice does not support function_call field on messages")
 		}
 

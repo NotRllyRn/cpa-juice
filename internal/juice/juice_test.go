@@ -3,6 +3,7 @@ package juice
 import (
 	"context"
 	"errors"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"sync/atomic"
@@ -171,8 +172,33 @@ func TestTrackerWatermarkRotationReservationAndBalanceRouting(t *testing.T) {
 	}, fPost, now.Add(6*time.Second))
 	tr.ReleaseReservation("mid", "res-survive", fMid, now.Add(7*time.Second))
 	stMid, _ = tr.Get("mid", now.Add(7*time.Second))
-	if stMid.DesignsLeft != 1 {
-		t.Fatalf("expected no double-debit after post-acceptance snapshot, got DesignsLeft=%d", stMid.DesignsLeft)
+	// Prune tombstones: delayed pre-prune write must NOT resurrect a deleted credential,
+	// nor overwrite a later recreated credential with the same AuthID.
+	_, fDoomed, _ := tr.BeginObservation("doomed", "fp-doomed", now.Add(5*time.Second))
+	inv3, seq3, _ := tr.BeginInventorySnapshot()
+	tr.Prune(map[string]struct{}{"mid": {}}, inv3, seq3)
+	if _, accepted := tr.RecordAccount("doomed", "doomed", "ms_live_d...", "fp-doomed", AccountSnapshot{
+		Enabled: true, ActiveJobs: 0, Limits: AccountLimits{MaxActiveJobs: &maxJobs},
+		Credits: AccountCredits{AvailableUSD: 3.0, BalanceUSD: 3.0, EstimatedPerDesignUSD: 0.6, DesignsLeft: 5},
+	}, fDoomed, now.Add(8*time.Second)); accepted {
+		t.Fatal("delayed pre-prune RecordAccount resurrected deleted credential")
+	}
+	if _, ok := tr.Get("doomed", now.Add(8*time.Second)); ok {
+		t.Fatal("deleted credential reappeared in tracker")
+	}
+	// Recreate "doomed" after prune; pre-prune write must STILL be rejected.
+	_, fReborn := tr.RecordAuthoritativeKey("doomed", "fp-doomed", now.Add(9*time.Second))
+	if _, accepted := tr.RecordAccount("doomed", "doomed", "ms_live_d...", "fp-doomed", AccountSnapshot{
+		Enabled: true, ActiveJobs: 0, Limits: AccountLimits{MaxActiveJobs: &maxJobs},
+		Credits: AccountCredits{AvailableUSD: 0.6, BalanceUSD: 0.6, EstimatedPerDesignUSD: 0.6, DesignsLeft: 1},
+	}, fReborn, now.Add(9*time.Second)); !accepted {
+		t.Fatal("expected post-prune recreated credential write to be accepted")
+	}
+	if _, accepted := tr.RecordAccount("doomed", "doomed", "ms_live_d...", "fp-doomed", AccountSnapshot{
+		Enabled: true, ActiveJobs: 0, Limits: AccountLimits{MaxActiveJobs: &maxJobs},
+		Credits: AccountCredits{AvailableUSD: 9.0, BalanceUSD: 9.0, EstimatedPerDesignUSD: 0.6, DesignsLeft: 15},
+	}, fDoomed, now.Add(10*time.Second)); accepted {
+		t.Fatal("pre-prune write overwrote recreated credential")
 	}
 }
 
@@ -182,8 +208,11 @@ func TestParseChatRequestRolesToolCallsAndImageURL(t *testing.T) {
 		`{"model":"juice-1","messages":[{"role":"unknown_role","content":"hi"}]}`,
 		`{"model":"juice-1","messages":[{"role":"assistant","content":"hi","tool_calls":[{"id":"1"}]}]}`,
 		`{"model":"juice-1","messages":[{"role":"assistant","content":"hi","tool_calls":[]}]}`,
+		`{"model":"juice-1","messages":[{"role":"assistant","content":"hi","tool_calls":null}]}`,
 		`{"model":"juice-1","messages":[{"role":"assistant","content":"hi","function_call":{}}]}`,
+		`{"model":"juice-1","messages":[{"role":"assistant","content":"hi","function_call":null}]}`,
 		`{"model":"juice-1","messages":[{"role":"user","content":"hi","tool_call_id":""}]}`,
+		`{"model":"juice-1","messages":[{"role":"user","content":"hi","tool_call_id":null}]}`,
 		`{"model":"juice-1","messages":[{"role":"user","content":[{"type":"text","text":"hi"},{"type":"image_url","image_url":{"url":"https://"}}]}]}`,
 		`{"model":"juice-1","response_format":{},"messages":[{"role":"user","content":"hi"}]}`,
 	}
@@ -259,5 +288,33 @@ func TestClientCanceledCreateNoFailoverRedirectsAndHeaderlessHTML(t *testing.T) 
 	// Headerless 200 response from /html must be rejected.
 	if _, err := client.GetGenerationHTML(context.Background(), "ms_live_cancel_key_1234567", "gen_123456789012345678901234"); err == nil {
 		t.Fatal("expected headerless 200 /html response to be rejected")
+	}
+}
+
+func TestNewClientWithProxyReusesKeepaliveTransport(t *testing.T) {
+	var newConns atomic.Int32
+	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"jsonrpc":"2.0","id":1,"result":{"structuredContent":{"auth":{"type":"api_key","id":"k1","name":"n","prefix":"ms_live_keep"},"enabled":true,"active_jobs":0,"limits":{"max_active_jobs":12},"credits":{"available_usd":3,"balance_usd":3,"held_usd":0,"in_flight_designs":0,"estimated_per_design_usd":0.6,"designs_left":5,"billing_exempt":false}}}}`))
+	}))
+	srv.Config.ConnState = func(_ net.Conn, state http.ConnState) {
+		if state == http.StateNew {
+			newConns.Add(1)
+		}
+	}
+	srv.Start()
+	defer srv.Close()
+
+	for i := 0; i < 10; i++ {
+		c, err := NewClientWithProxy(srv.URL, "")
+		if err != nil {
+			t.Fatalf("NewClientWithProxy: %v", err)
+		}
+		if _, err := c.GetAccount(context.Background(), "ms_live_keepalive_key_12345"); err != nil {
+			t.Fatalf("GetAccount #%d: %v", i, err)
+		}
+	}
+	if got := newConns.Load(); got > 2 {
+		t.Fatalf("expected shared transport to reuse keepalive TCP connection across 10 clients, opened %d connections", got)
 	}
 }

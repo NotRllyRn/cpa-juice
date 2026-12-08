@@ -356,4 +356,69 @@ func TestRound5QuotaFractionAndEmitStreamCancelJoin(t *testing.T) {
 	if !errors.Is(err, context.DeadlineExceeded) || !closeCalled.Load() || !emitExited.Load() {
 		t.Fatalf("expected emitStreamBounded to close stream and join emit goroutine; err=%v closed=%v exited=%v", err, closeCalled.Load(), emitExited.Load())
 	}
+
+	// Unload safety: if host.stream.close fails (CPA callback gate already closed) while emit is blocked,
+	// emitStreamBounded must still return within bounded grace period instead of deadlocking shutdown.
+	stuckCh := make(chan struct{})
+	defer close(stuckCh)
+	aUnload := newApplication(func(method string, payload any, dst any) error {
+		if method == pluginabi.MethodHostStreamEmit {
+			<-stuckCh
+			return nil
+		}
+		return errors.New("callback gate closed")
+	})
+	defer aUnload.stop()
+	uCtx, uCancel := context.WithTimeout(context.Background(), 30*time.Millisecond)
+	defer uCancel()
+	start := time.Now()
+	uErr := aUnload.emitStreamBounded(uCtx, "stream-unload", []byte("data: {}\n\n"))
+	if !errors.Is(uErr, context.DeadlineExceeded) || time.Since(start) > 2*time.Second {
+		t.Fatalf("expected bounded return when stream.close fails on unload; err=%v elapsed=%v", uErr, time.Since(start))
+	}
+
+	// Delayed auth.parse must NOT overwrite cachedHostProxy/cachedAuthDir or rotate active keys.
+	aParse := newApplication(func(method string, payload any, dst any) error { return nil })
+	defer aParse.stop()
+	_ = callApp(t, aParse, pluginabi.MethodPluginRegister, map[string]any{
+		"schema_version": pluginabi.SchemaVersion,
+		"config_yaml":    []byte("enabled: true\n"),
+	})
+	_ = callApp(t, aParse, pluginabi.MethodModelStatic, pluginapi.StaticModelRequest{
+		Host: pluginapi.HostConfigSummary{ProxyURL: "http://127.0.0.1:9999", AuthDir: "/new-auth-dir"},
+	})
+	// Prime active key in tracker.
+	_, _, _ = aParse.tracker.BeginObservation("juice-a.json", juice.KeyFingerprint("ms_live_working_key_123456"), time.Now())
+	// Deliver delayed/failed upload auth.parse with old host summary and different key.
+	_ = callApp(t, aParse, pluginabi.MethodAuthParse, pluginapi.AuthParseRequest{
+		FileName: "juice-a.json",
+		Provider: "juice",
+		RawJSON:  []byte(`{"type":"juice","api_key":"ms_live_uncommitted_key_999"}`),
+		Host:     pluginapi.HostConfigSummary{ProxyURL: "http://127.0.0.1:1111", AuthDir: "/old-auth-dir"},
+	})
+	if p, dir := aParse.getCachedHostInfo(); p != "http://127.0.0.1:9999" || dir != "/new-auth-dir" {
+		t.Fatalf("delayed auth.parse overwrote cached host info: proxy=%q dir=%q", p, dir)
+	}
+	if _, _, matched := aParse.tracker.BeginObservation("juice-a.json", juice.KeyFingerprint("ms_live_working_key_123456"), time.Now()); !matched {
+		t.Fatal("uncommitted auth.parse rotated working key offline")
+	}
+
+	// Invalid config must exclude Juice candidates on mixed-provider routes instead of blocking healthy providers.
+	aBad := newApplication(func(method string, payload any, dst any) error { return nil })
+	defer aBad.stop()
+	_ = callApp(t, aBad, pluginabi.MethodPluginRegister, map[string]any{
+		"schema_version": pluginabi.SchemaVersion,
+		"config_yaml":    []byte("bogus_invalid_key: true\n"),
+	})
+	mixedEnv := callApp(t, aBad, pluginabi.MethodSchedulerPick, pluginapi.SchedulerPickRequest{
+		Candidates: []pluginapi.SchedulerAuthCandidate{
+			{ID: "juice-1.json", Provider: "juice", Priority: 10},
+			{ID: "openai-1.json", Provider: "openai", Priority: 1},
+		},
+	})
+	var pickResp pluginapi.SchedulerPickResponse
+	_ = json.Unmarshal(mixedEnv.Result, &pickResp)
+	if !mixedEnv.OK || pickResp.Handled || len(pickResp.ExcludeCandidates) != 1 || pickResp.ExcludeCandidates[0] != "juice-1.json" {
+		t.Fatalf("expected invalid config to exclude Juice on mixed-provider route, got ok=%v resp=%+v", mixedEnv.OK, pickResp)
+	}
 }

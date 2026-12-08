@@ -16,6 +16,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/proxyutil"
@@ -70,6 +71,69 @@ type Client struct {
 	httpClient *http.Client
 }
 
+const maxCachedProxyTransports = 64
+
+var (
+	transportPoolMu     sync.RWMutex
+	directTransport     *http.Transport
+	proxyTransportCache = make(map[string]*http.Transport)
+)
+
+func getDirectTransport() *http.Transport {
+	transportPoolMu.RLock()
+	tr := directTransport
+	transportPoolMu.RUnlock()
+	if tr != nil {
+		return tr
+	}
+	transportPoolMu.Lock()
+	defer transportPoolMu.Unlock()
+	if directTransport == nil {
+		directTransport = proxyutil.NewDirectTransport()
+	}
+	return directTransport
+}
+
+func getProxyTransport(proxyURL string) (*http.Transport, error) {
+	transportPoolMu.RLock()
+	tr, ok := proxyTransportCache[proxyURL]
+	transportPoolMu.RUnlock()
+	if ok {
+		return tr, nil
+	}
+	built, _, err := proxyutil.BuildHTTPTransport(proxyURL)
+	if err != nil {
+		return nil, fmt.Errorf("build proxy transport: %w", err)
+	}
+	transportPoolMu.Lock()
+	defer transportPoolMu.Unlock()
+	if existing, ok := proxyTransportCache[proxyURL]; ok {
+		built.CloseIdleConnections()
+		return existing, nil
+	}
+	if len(proxyTransportCache) >= maxCachedProxyTransports {
+		for k, old := range proxyTransportCache {
+			old.CloseIdleConnections()
+			delete(proxyTransportCache, k)
+			break
+		}
+	}
+	proxyTransportCache[proxyURL] = built
+	return built, nil
+}
+
+// CloseIdleTransports closes idle connections across shared HTTP transports on plugin stop.
+func CloseIdleTransports() {
+	transportPoolMu.RLock()
+	defer transportPoolMu.RUnlock()
+	if directTransport != nil {
+		directTransport.CloseIdleConnections()
+	}
+	for _, tr := range proxyTransportCache {
+		tr.CloseIdleConnections()
+	}
+}
+
 func NewClient(baseURL string, httpClient *http.Client) *Client {
 	base := strings.TrimRight(strings.TrimSpace(baseURL), "/")
 	if base == "" {
@@ -78,7 +142,7 @@ func NewClient(baseURL string, httpClient *http.Client) *Client {
 	if httpClient == nil {
 		httpClient = &http.Client{
 			Timeout:   defaultHTTPTimeout,
-			Transport: proxyutil.NewDirectTransport(),
+			Transport: getDirectTransport(),
 		}
 	}
 	c := *httpClient
@@ -109,9 +173,9 @@ func NewClientWithProxy(baseURL, proxyURL string) (*Client, error) {
 	case proxyutil.ModeDirect, proxyutil.ModeInherit:
 		return NewClient(baseURL, nil), nil
 	case proxyutil.ModeProxy:
-		transport, _, err := proxyutil.BuildHTTPTransport(proxyURL)
+		transport, err := getProxyTransport(proxyURL)
 		if err != nil {
-			return nil, fmt.Errorf("build proxy transport: %w", err)
+			return nil, err
 		}
 		return NewClient(baseURL, &http.Client{
 			Timeout:   defaultHTTPTimeout,

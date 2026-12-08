@@ -168,6 +168,7 @@ func (a *application) stop() {
 		cancel()
 	}
 	a.wg.Wait()
+	juice.CloseIdleTransports()
 }
 
 func (a *application) runReconciler(ctx context.Context) {
@@ -422,7 +423,6 @@ func (a *application) handleAuthParse(raw []byte) []byte {
 			HTTPStatus: http.StatusBadRequest,
 		})
 	}
-	a.recordHostSummary(req.Host)
 	if err := validateJuiceProvider(req.Provider); err != nil {
 		return okEnvelope(pluginapi.AuthParseResponse{Handled: false})
 	}
@@ -446,9 +446,6 @@ func (a *application) handleAuthParse(raw []byte) []byte {
 		label = juice.SanitizeKeyPrefix(stored.APIKey)
 	}
 	storageBytes, _ := json.Marshal(stored)
-	if req.FileName != "" {
-		a.tracker.RecordAuthoritativeKey(req.FileName, juice.KeyFingerprint(stored.APIKey), a.now())
-	}
 
 	return okEnvelope(pluginapi.AuthParseResponse{
 		Handled: true,
@@ -628,6 +625,24 @@ func (a *application) handleSchedulerPick(raw []byte) []byte {
 		return okEnvelope(pluginapi.SchedulerPickResponse{Handled: false})
 	}
 
+	if _, reason, operational := a.isOperational(); !operational {
+		if hasOtherProviders {
+			exclude := make([]string, 0, len(juiceCandidates))
+			for _, c := range juiceCandidates {
+				exclude = append(exclude, c.AuthID)
+			}
+			return okEnvelope(pluginapi.SchedulerPickResponse{
+				Handled:           false,
+				ExcludeCandidates: exclude,
+			})
+		}
+		return errorEnvelope(&pluginabi.Error{
+			Code:       pluginabi.ErrorCodeRequestScoped,
+			Message:    reason,
+			HTTPStatus: http.StatusServiceUnavailable,
+		})
+	}
+
 	pick := a.tracker.PickCandidate(juiceCandidates, hasOtherProviders, a.now())
 	if pick.Reject {
 		status := pick.HTTPStatus
@@ -731,12 +746,16 @@ func (a *application) handleExecutorExecute(raw []byte) []byte {
 		})
 	}
 	if !matched {
-		return errorEnvelope(&pluginabi.Error{
-			Code:              pluginabi.ErrorCodeTransientRateLimit,
-			Message:           "Juice credential was rotated; retry with current credential",
-			HTTPStatus:        http.StatusTooManyRequests,
-			RetryAfterSeconds: 1,
-		})
+		if a.verifyCommittedKey(req.AuthID, fp) {
+			cfg, fence = a.tracker.RecordAuthoritativeKey(req.AuthID, fp, a.now())
+		} else {
+			return errorEnvelope(&pluginabi.Error{
+				Code:              pluginabi.ErrorCodeTransientRateLimit,
+				Message:           "Juice credential was rotated; retry with current credential",
+				HTTPStatus:        http.StatusTooManyRequests,
+				RetryAfterSeconds: 1,
+			})
+		}
 	}
 
 	effectiveProxy := a.resolveProxyURL(cfg, proxyURL, "")
@@ -914,12 +933,16 @@ func (a *application) handleExecutorExecuteStream(raw []byte) []byte {
 		})
 	}
 	if !matched {
-		return errorEnvelope(&pluginabi.Error{
-			Code:              pluginabi.ErrorCodeTransientRateLimit,
-			Message:           "Juice credential was rotated; retry with current credential",
-			HTTPStatus:        http.StatusTooManyRequests,
-			RetryAfterSeconds: 1,
-		})
+		if a.verifyCommittedKey(req.AuthID, fp) {
+			cfg, fence = a.tracker.RecordAuthoritativeKey(req.AuthID, fp, a.now())
+		} else {
+			return errorEnvelope(&pluginabi.Error{
+				Code:              pluginabi.ErrorCodeTransientRateLimit,
+				Message:           "Juice credential was rotated; retry with current credential",
+				HTTPStatus:        http.StatusTooManyRequests,
+				RetryAfterSeconds: 1,
+			})
+		}
 	}
 
 	effectiveProxy := a.resolveProxyURL(cfg, proxyURL, "")
@@ -1430,26 +1453,11 @@ func (a *application) handleAddAccount(baseCtx context.Context, body []byte) []b
 	}
 
 	// Publish atomically directly to CPA's authDir (CPA's watcher picks up the file).
-	// Avoids host.auth.save's non-atomic os.WriteFile clobber.
+	// Write + fsync to a hidden temp file FIRST so partial/empty .json files are
+	// never visible in authDir; then publish via os.Link (atomic no-clobber) for
+	// replace=false or os.Rename (atomic replace) for replace=true.
 	candidatePath := filepath.Join(authDir, fileName)
-	if !input.Replace {
-		f, err := os.OpenFile(candidatePath, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
-		if err != nil {
-			if os.IsExist(err) {
-				return mgmtJSON(http.StatusConflict, map[string]string{
-					"error": fmt.Sprintf("file %s already exists on disk; set replace=true to overwrite", fileName),
-				})
-			}
-			return mgmtJSON(http.StatusInternalServerError, map[string]string{"error": "failed to claim auth file atomically"})
-		}
-		_, writeErr := f.Write(rawAuth)
-		syncErr := f.Sync()
-		closeErr := f.Close()
-		if writeErr != nil || syncErr != nil || closeErr != nil {
-			_ = os.Remove(candidatePath)
-			return mgmtJSON(http.StatusInternalServerError, map[string]string{"error": "failed to write auth file"})
-		}
-	} else {
+	if input.Replace {
 		info, err := os.Lstat(candidatePath)
 		if err != nil && !os.IsNotExist(err) {
 			return mgmtJSON(http.StatusInternalServerError, map[string]string{"error": "failed to inspect existing auth file"})
@@ -1459,23 +1467,39 @@ func (a *application) handleAddAccount(baseCtx context.Context, body []byte) []b
 				"error": fmt.Sprintf("refusing to replace non-regular target %s", fileName),
 			})
 		}
-		tmpFile, err := os.CreateTemp(authDir, ".juice-tmp-*")
-		if err != nil {
-			return mgmtJSON(http.StatusInternalServerError, map[string]string{"error": "failed to create temporary auth file"})
-		}
-		tmpPath := tmpFile.Name()
-		chmodErr := tmpFile.Chmod(0o600)
-		_, writeErr := tmpFile.Write(rawAuth)
-		syncErr := tmpFile.Sync()
-		closeErr := tmpFile.Close()
-		if chmodErr != nil || writeErr != nil || syncErr != nil || closeErr != nil {
+	}
+	tmpFile, err := os.CreateTemp(authDir, ".juice-tmp-*")
+	if err != nil {
+		return mgmtJSON(http.StatusInternalServerError, map[string]string{"error": "failed to create temporary auth file"})
+	}
+	tmpPath := tmpFile.Name()
+	cleanupTmp := true
+	defer func() {
+		if cleanupTmp {
 			_ = os.Remove(tmpPath)
-			return mgmtJSON(http.StatusInternalServerError, map[string]string{"error": "failed to write temporary auth file"})
 		}
+	}()
+	chmodErr := tmpFile.Chmod(0o600)
+	_, writeErr := tmpFile.Write(rawAuth)
+	syncErr := tmpFile.Sync()
+	closeErr := tmpFile.Close()
+	if chmodErr != nil || writeErr != nil || syncErr != nil || closeErr != nil {
+		return mgmtJSON(http.StatusInternalServerError, map[string]string{"error": "failed to write temporary auth file"})
+	}
+	if !input.Replace {
+		if err := os.Link(tmpPath, candidatePath); err != nil {
+			if os.IsExist(err) {
+				return mgmtJSON(http.StatusConflict, map[string]string{
+					"error": fmt.Sprintf("file %s already exists on disk; set replace=true to overwrite", fileName),
+				})
+			}
+			return mgmtJSON(http.StatusInternalServerError, map[string]string{"error": "failed to publish auth file atomically"})
+		}
+	} else {
 		if err := os.Rename(tmpPath, candidatePath); err != nil {
-			_ = os.Remove(tmpPath)
 			return mgmtJSON(http.StatusInternalServerError, map[string]string{"error": "failed to replace auth file atomically"})
 		}
+		cleanupTmp = false
 	}
 
 	var st juice.AccountState
@@ -1484,6 +1508,7 @@ func (a *application) handleAddAccount(baseCtx context.Context, body []byte) []b
 		writeFence := juice.WriteFence{
 			Epoch:       origEpoch,
 			CredVersion: authFence.CredVersion,
+			PruneSeq:    authFence.PruneSeq,
 			StartedAt:   reqStartedAt,
 		}
 		st, _ = a.tracker.RecordAccount(fileName, label, prefix, fp, snap, writeFence, a.now())
@@ -1593,6 +1618,7 @@ func (a *application) refreshAccountAsync(cfg juice.Config, origFence juice.Writ
 	fence := juice.WriteFence{
 		Epoch:       origFence.Epoch,
 		CredVersion: origFence.CredVersion,
+		PruneSeq:    origFence.PruneSeq,
 		StartedAt:   a.now(),
 	}
 	go func() {
@@ -1621,6 +1647,43 @@ func (a *application) refreshAccountAsync(cfg juice.Config, origFence juice.Writ
 	}()
 }
 
+// verifyCommittedKey checks CPA's committed auth store to distinguish a real
+// committed key rotation (e.g. via CPA management upload) from a delayed caller
+// holding a stale pre-rotation key.
+func (a *application) verifyCommittedKey(authID, fingerprint string) bool {
+	if authID == "" || fingerprint == "" || a.host == nil {
+		return false
+	}
+	var listResp struct {
+		Files []pluginapi.HostAuthFileEntry `json:"files"`
+	}
+	if err := a.host(pluginabi.MethodHostAuthList, struct{}{}, &listResp); err != nil {
+		return false
+	}
+	for _, f := range listResp.Files {
+		if !strings.EqualFold(f.Provider, juice.ProviderID) && !strings.EqualFold(f.Type, juice.ProviderID) {
+			continue
+		}
+		id := f.ID
+		if id == "" {
+			id = f.Name
+		}
+		if id != authID {
+			continue
+		}
+		var getResp pluginapi.HostAuthGetResponse
+		if err := a.host(pluginabi.MethodHostAuthGet, pluginapi.HostAuthGetRequest{AuthIndex: f.AuthIndex}, &getResp); err != nil {
+			return false
+		}
+		k, _, err := juice.ExtractAPIKey(getResp.JSON)
+		if err != nil {
+			return false
+		}
+		return juice.KeyFingerprint(k) == fingerprint
+	}
+	return false
+}
+
 func (a *application) emitStreamBounded(ctx context.Context, streamID string, payload []byte) error {
 	done := make(chan error, 1)
 	go func() {
@@ -1640,13 +1703,19 @@ func (a *application) emitStreamBounded(ctx context.Context, streamID string, pa
 	case err := <-done:
 		return err
 	case <-ctx.Done():
-		// Close the host stream to unblock CPA's streamBridge.emit before joining.
+		// Close the host stream to unblock CPA's streamBridge.emit, then wait
+		// briefly so plugin unload cannot hang if CPA already closed callbacks.
 		a.closeStream(streamID, &pluginabi.Error{
 			Code:       pluginabi.ErrorCodeStreamTruncated,
 			Message:    "stream emit canceled",
 			HTTPStatus: http.StatusGatewayTimeout,
 		})
-		<-done
+		grace := time.NewTimer(250 * time.Millisecond)
+		defer grace.Stop()
+		select {
+		case <-done:
+		case <-grace.C:
+		}
 		return ctx.Err()
 	case <-timer.C:
 		a.closeStream(streamID, &pluginabi.Error{
@@ -1654,7 +1723,12 @@ func (a *application) emitStreamBounded(ctx context.Context, streamID string, pa
 			Message:    "stream emit timed out",
 			HTTPStatus: http.StatusGatewayTimeout,
 		})
-		<-done
+		grace := time.NewTimer(250 * time.Millisecond)
+		defer grace.Stop()
+		select {
+		case <-done:
+		case <-grace.C:
+		}
 		return context.DeadlineExceeded
 	}
 }

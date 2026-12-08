@@ -51,6 +51,7 @@ type accountRecord struct {
 	state               AccountState
 	keyFingerprint      string
 	credVersion         uint64
+	bornAtPruneSeq      uint64
 	watermark           time.Time // unified monotonic watermark across snapshots, errors, invalidations, and releases
 	serverCooldownUntil time.Time
 	reservations        map[string]*reservationEntry
@@ -91,6 +92,7 @@ type PickResult struct {
 type WriteFence struct {
 	Epoch       uint64
 	CredVersion uint64
+	PruneSeq    uint64
 	StartedAt   time.Time
 }
 
@@ -98,7 +100,9 @@ type Tracker struct {
 	mu               sync.RWMutex
 	cfg              Config
 	accounts         map[string]*accountRecord
+	tombstones       map[string]uint64
 	epoch            uint64
+	pruneSeq         uint64
 	inventoryVersion uint64
 	lastListSeq      uint64
 	savesInFlight    int
@@ -110,6 +114,7 @@ func NewTracker(cfg Config) *Tracker {
 	return &Tracker{
 		cfg:              cfg,
 		accounts:         make(map[string]*accountRecord),
+		tombstones:       make(map[string]uint64),
 		epoch:            1,
 		inventoryVersion: 1,
 	}
@@ -121,6 +126,7 @@ func (t *Tracker) UpdateConfig(cfg Config, configErr string) {
 	t.configError = configErr
 	if t.cfg.BaseURL != cfg.BaseURL {
 		t.accounts = make(map[string]*accountRecord)
+		t.tombstones = make(map[string]uint64)
 		t.epoch++
 	}
 	t.cfg = cfg
@@ -185,6 +191,7 @@ func (t *Tracker) RecordAuthoritativeKey(authID, fingerprint string, now time.Ti
 	return t.cfg, WriteFence{
 		Epoch:       t.epoch,
 		CredVersion: rec.credVersion,
+		PruneSeq:    t.pruneSeq,
 		StartedAt:   now,
 	}
 }
@@ -205,6 +212,7 @@ func (t *Tracker) BeginObservation(authID, fingerprint string, now time.Time) (C
 			return t.cfg, WriteFence{
 				Epoch:       t.epoch,
 				CredVersion: 0,
+				PruneSeq:    t.pruneSeq,
 				StartedAt:   now,
 			}, false
 		}
@@ -212,17 +220,21 @@ func (t *Tracker) BeginObservation(authID, fingerprint string, now time.Time) (C
 	return t.cfg, WriteFence{
 		Epoch:       t.epoch,
 		CredVersion: rec.credVersion,
+		PruneSeq:    t.pruneSeq,
 		StartedAt:   now,
 	}, true
 }
 
 // AdoptKeyWithFence validates that a delayed host.auth.get read has not been
-// superseded by a newer epoch, credential version, or watermark before adopting
-// its fingerprint during reconciliation.
+// superseded by a newer epoch, prune, credential version, or watermark before
+// adopting its fingerprint during reconciliation.
 func (t *Tracker) AdoptKeyWithFence(authID, fingerprint string, preFence WriteFence, now time.Time) (Config, WriteFence, bool) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	if preFence.Epoch != 0 && preFence.Epoch != t.epoch {
+		return t.cfg, WriteFence{}, false
+	}
+	if t.isFencedByPruneLocked(authID, preFence) {
 		return t.cfg, WriteFence{}, false
 	}
 	rec := t.getOrCreateLocked(authID)
@@ -248,6 +260,7 @@ func (t *Tracker) AdoptKeyWithFence(authID, fingerprint string, preFence WriteFe
 	return t.cfg, WriteFence{
 		Epoch:       t.epoch,
 		CredVersion: rec.credVersion,
+		PruneSeq:    t.pruneSeq,
 		StartedAt:   now,
 	}, true
 }
@@ -258,6 +271,12 @@ func (t *Tracker) RecordAccount(authID, label, keyPrefix, fingerprint string, sn
 	defer t.mu.Unlock()
 
 	if fence.Epoch != 0 && fence.Epoch != t.epoch {
+		return AccountState{AuthID: authID, State: StateUnknown}, false
+	}
+	if t.isFencedByPruneLocked(authID, fence) {
+		if rec, ok := t.accounts[authID]; ok {
+			return t.effectiveStateLocked(rec, now), false
+		}
 		return AccountState{AuthID: authID, State: StateUnknown}, false
 	}
 
@@ -349,6 +368,9 @@ func (t *Tracker) RecordAPIError(authID, fingerprint string, apiErr *APIError, f
 	if fence.Epoch != 0 && fence.Epoch != t.epoch {
 		return
 	}
+	if t.isFencedByPruneLocked(authID, fence) {
+		return
+	}
 	rec := t.getOrCreateLocked(authID)
 	if fence.CredVersion != 0 && fence.CredVersion < rec.credVersion {
 		return
@@ -438,6 +460,9 @@ func (t *Tracker) TryReserve(authID, resID string, fence WriteFence, now time.Ti
 	defer t.mu.Unlock()
 
 	if fence.Epoch != 0 && fence.Epoch != t.epoch {
+		return false
+	}
+	if t.isFencedByPruneLocked(authID, fence) {
 		return false
 	}
 	rec := t.getOrCreateLocked(authID)
@@ -539,6 +564,9 @@ func (t *Tracker) MarkUnknown(authID string, fence WriteFence) {
 	if fence.Epoch != 0 && fence.Epoch != t.epoch {
 		return
 	}
+	if t.isFencedByPruneLocked(authID, fence) {
+		return
+	}
 	rec, ok := t.accounts[authID]
 	if !ok {
 		return
@@ -582,8 +610,9 @@ func (t *Tracker) Get(authID string, now time.Time) (AccountState, bool) {
 }
 
 // Prune removes deleted accounts without bumping the global epoch (preserving
-// in-flight reservations on all surviving wallets) and rejects stale inventory
-// listings when a newer listing or account save has occurred.
+// in-flight reservations on all surviving wallets), records prune tombstones so
+// delayed pre-prune writes cannot resurrect deleted credentials, and rejects
+// stale inventory listings when a newer listing or account save has occurred.
 func (t *Tracker) Prune(knownIDs map[string]struct{}, expectedInventoryVersion, expectedListSeq uint64) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
@@ -596,9 +625,20 @@ func (t *Tracker) Prune(knownIDs map[string]struct{}, expectedInventoryVersion, 
 	if expectedListSeq != 0 && expectedListSeq != t.lastListSeq {
 		return
 	}
+	var deleted []string
 	for id := range t.accounts {
 		if _, ok := knownIDs[id]; !ok {
+			deleted = append(deleted, id)
+		}
+	}
+	if len(deleted) > 0 {
+		t.pruneSeq++
+		if t.tombstones == nil {
+			t.tombstones = make(map[string]uint64)
+		}
+		for _, id := range deleted {
 			delete(t.accounts, id)
+			t.tombstones[id] = t.pruneSeq
 		}
 	}
 }
@@ -894,6 +934,16 @@ func (t *Tracker) Summary(now time.Time) PoolSummary {
 	return summary
 }
 
+func (t *Tracker) isFencedByPruneLocked(authID string, fence WriteFence) bool {
+	if rec, ok := t.accounts[authID]; ok {
+		return fence.PruneSeq < rec.bornAtPruneSeq
+	}
+	if tombSeq, ok := t.tombstones[authID]; ok {
+		return fence.PruneSeq < tombSeq
+	}
+	return false
+}
+
 func (t *Tracker) getOrCreateLocked(authID string) *accountRecord {
 	rec, ok := t.accounts[authID]
 	if !ok {
@@ -902,9 +952,11 @@ func (t *Tracker) getOrCreateLocked(authID string) *accountRecord {
 				AuthID: authID,
 				State:  StateUnknown,
 			},
-			credVersion: 1,
+			credVersion:    1,
+			bornAtPruneSeq: t.pruneSeq,
 		}
 		t.accounts[authID] = rec
+		delete(t.tombstones, authID)
 	}
 	return rec
 }

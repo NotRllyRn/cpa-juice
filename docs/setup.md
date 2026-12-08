@@ -33,7 +33,7 @@ Place JSON files in CPA's auth directory (or use `POST /v0/management/cpa-juice/
 
 All management routes require CPA's management key:
 - `GET /v0/management/cpa-juice/status` — Pool totals (`total_balance_usd`, `total_available_usd`, `total_designs_left`, `total_active_jobs`) and per-account state (key prefix only; secrets are never returned).
-- `POST /v0/management/cpa-juice/refresh` — Refreshes live balance and `designs_left` for all Juice accounts via `get_account` and resets CPA cooldowns for recovered accounts.
+- `POST /v0/management/cpa-juice/refresh` — Refreshes live balance and `designs_left` for all Juice accounts via `get_account` (existing CPA host cooldowns clear on expiry or via CPA's quota reset).
 - `POST /v0/management/cpa-juice/accounts` — Validates a `ms_live_...` key via `get_account` and saves it atomically as a CPA auth file (`{"api_key":"ms_live_...","label":"acct-1"}`). Adding an already-registered key is idempotent (`200`); overwriting an existing file requires `"replace": true` (symlinks and non-regular targets are rejected).
 - `GET /v0/resource/plugins/cpa-juice/status` — Read-only status dashboard UI (keeps the management key in page memory only).
 
