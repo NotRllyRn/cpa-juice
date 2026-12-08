@@ -381,6 +381,7 @@ func (t *Tracker) adoptKeyWithFence(authID, fingerprint string, preFence WriteFe
 		rec.keyFingerprint = fingerprint
 		rec.serverCooldownUntil = time.Time{}
 		rec.needsReconcile = false
+		rec.prunedPending = false
 		rec.watermark = now
 		rec.state = AccountState{
 			AuthID: authID,
@@ -389,9 +390,12 @@ func (t *Tracker) adoptKeyWithFence(authID, fingerprint string, preFence WriteFe
 		}
 	} else if fingerprint != "" && rec.keyFingerprint == "" {
 		rec.keyFingerprint = fingerprint
+		rec.prunedPending = false
 		if now.After(rec.watermark) {
 			rec.watermark = now
 		}
+	} else {
+		rec.prunedPending = false
 	}
 	return t.cfg, WriteFence{
 		Epoch:       t.epoch,
@@ -437,6 +441,7 @@ func (t *Tracker) RecordAccount(authID, label, keyPrefix, fingerprint string, sn
 	rec.watermark = startedAt
 	rec.lastVerifiedAt = startedAt
 	rec.needsReconcile = false
+	rec.prunedPending = false
 
 	st := &rec.state
 	if label != "" {
@@ -701,9 +706,10 @@ func (t *Tracker) TryReserve(authID, resID string, fence WriteFence, now time.Ti
 	if fence.CredVersion == 0 || fence.CredVersion != rec.credVersion {
 		return false
 	}
-	// Never admit work during an active server Retry-After cooldown or while
-	// waiting for a post-overlap reconciliation snapshot.
-	if now.Before(rec.serverCooldownUntil) || rec.needsReconcile {
+	// Never admit work for a pruned/disabled credential awaiting reservation
+	// drain, during an active server Retry-After cooldown, or while waiting for
+	// a post-overlap reconciliation snapshot.
+	if rec.prunedPending || now.Before(rec.serverCooldownUntil) || rec.needsReconcile {
 		return false
 	}
 	if rec.state.State == StateUnknown || t.isExpiredCooldownLocked(rec, now) {

@@ -1867,8 +1867,84 @@ func TestRound17PlaygroundSlotMidPostDebitDupNullLegacyProxyAndRollbackResume(t 
 	if sum := trPrune.Summary(nowP.Add(2 * time.Second)); sum.TotalAccounts != 0 || sum.TotalBalanceUSD != 0 {
 		t.Fatalf("Prune retained disabled/deleted balance in Summary while reservation active: %+v", sum)
 	}
+	// Round 32 regression 1: prunedPending credential must reject new TryReserve!
+	if trPrune.TryReserve("res-dis.json", "r2", fP, nowP.Add(2500*time.Millisecond)) {
+		t.Fatal("TryReserve admitted a new job on a prunedPending credential")
+	}
 	trPrune.ReleaseReservation("res-dis.json", "r1", fP, nowP.Add(3*time.Second))
 	if _, ok := trPrune.Get("res-dis.json", nowP.Add(3*time.Second)); ok {
 		t.Fatal("expected prunedPending record to be deleted once last reservation released")
+	}
+
+	// Round 32 regression 2 & 3:
+	// - Deferred adoption with obsStartedAt must NOT discard the first quota snapshot.
+	// - Re-enabled credential with a verified RecordAccount clears prunedPending so finishing an old job does not delete it.
+	trR32 := juice.NewTracker(juice.DefaultConfig())
+	t0 := time.Now()
+	_, fNew0, _, _ := trR32.PeekObservationWithExists("new-r32.json", "fp-new", t0)
+	_, fAd, okAd := trR32.AdoptVerifiedKey("new-r32.json", "fp-new", fNew0, fNew0.StartedAt)
+	if !okAd {
+		t.Fatal("expected AdoptVerifiedKey to succeed for new key")
+	}
+	stAd, accAd := trR32.RecordAccount("new-r32.json", "n", "ms_live_n", "fp-new", juice.AccountSnapshot{
+		Enabled: true,
+		Credits: juice.AccountCredits{AvailableUSD: 3, BalanceUSD: 3, EstimatedPerDesignUSD: 0.6, DesignsLeft: 5},
+	}, fAd, t0.Add(time.Second))
+	if !accAd || stAd.DesignsLeft != 5 {
+		t.Fatalf("deferred adoption discarded first quota snapshot: acc=%v st=%+v", accAd, stAd)
+	}
+	// Disable -> prune while reservation active -> re-enable & RecordAccount -> release old reservation must NOT delete!
+	if !trR32.TryReserve("new-r32.json", "old-job", fAd, t0.Add(2*time.Second)) {
+		t.Fatal("expected TryReserve to succeed")
+	}
+	ep32, ls32, _ := trR32.BeginInventorySnapshot()
+	trR32.Prune(map[string]struct{}{}, ep32, ls32, t0.Add(3*time.Second))
+	_, fReEnable, _ := trR32.PeekObservation("new-r32.json", "fp-new", t0.Add(4*time.Second))
+	if _, okRe := trR32.RecordAccount("new-r32.json", "n", "ms_live_n", "fp-new", juice.AccountSnapshot{
+		Enabled: true,
+		Credits: juice.AccountCredits{AvailableUSD: 3, BalanceUSD: 3, EstimatedPerDesignUSD: 0.6, DesignsLeft: 5},
+	}, fReEnable, t0.Add(4*time.Second)); !okRe {
+		t.Fatal("expected re-enabled RecordAccount to succeed")
+	}
+	trR32.ReleaseReservation("new-r32.json", "old-job", fAd, t0.Add(5*time.Second))
+	if sum := trR32.Summary(t0.Add(5 * time.Second)); sum.TotalAccounts != 1 {
+		t.Fatalf("finishing old job deleted re-enabled account: %+v", sum)
+	}
+
+	// Round 32 regression 4: quota.fetch must return 409 (not A's balance) when A is replaced by disabled key B mid-GetAccount.
+	var replacedWithDisabledB atomic.Bool
+	srvR32 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		replacedWithDisabledB.Store(true)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"jsonrpc":"2.0","id":1,"result":{"structuredContent":{"auth":{"type":"api_key","id":"k_a","name":"a","prefix":"ms_live_a"},"enabled":true,"active_jobs":0,"limits":{"max_active_jobs":12},"credits":{"available_usd":9,"balance_usd":9,"held_usd":0,"in_flight_designs":0,"estimated_per_design_usd":0.6,"designs_left":15,"billing_exempt":false}}}}`))
+	}))
+	defer srvR32.Close()
+	aR32 := newApplication(func(method string, payload any, dst any) error {
+		switch method {
+		case pluginabi.MethodHostAuthList:
+			if replacedWithDisabledB.Load() {
+				return json.Unmarshal([]byte(`{"files":[{"id":"rotdis.json","name":"rotdis.json","provider":"juice","type":"juice","disabled":true}]}`), dst)
+			}
+			return json.Unmarshal([]byte(`{"files":[{"id":"rotdis.json","name":"rotdis.json","provider":"juice","type":"juice","disabled":false}]}`), dst)
+		case pluginabi.MethodHostAuthGet:
+			if replacedWithDisabledB.Load() {
+				return json.Unmarshal([]byte(`{"json":{"type":"juice","api_key":"ms_live_key_B_disabled_123"}}`), dst)
+			}
+			return json.Unmarshal([]byte(`{"json":{"type":"juice","api_key":"ms_live_key_A_active_12345"}}`), dst)
+		}
+		return nil
+	})
+	defer aR32.stop()
+	_ = callApp(t, aR32, pluginabi.MethodPluginRegister, map[string]any{
+		"schema_version": pluginabi.SchemaVersion,
+		"config_yaml":    []byte("enabled: true\nbase_url: " + srvR32.URL + "\n"),
+	})
+	qR32 := callApp(t, aR32, pluginabi.MethodQuotaFetch, pluginapi.QuotaFetchRequest{
+		AuthID:      "rotdis.json",
+		Provider:    "juice",
+		StorageJSON: []byte(`{"type":"juice","api_key":"ms_live_key_A_active_12345"}`),
+	})
+	if qR32.OK {
+		t.Fatal("quota.fetch returned key A's balance after credential was replaced by disabled key B")
 	}
 }

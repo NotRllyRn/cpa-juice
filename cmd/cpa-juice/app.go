@@ -880,8 +880,10 @@ func (a *application) handleModelsForAuth(raw []byte) []byte {
 				if stillTrack {
 					if needsAdopt {
 						obsStartedAt := fence.StartedAt
-						if _, adoptedFence, adopted := a.tracker.AdoptVerifiedKey(req.AuthID, fp, fence, a.now()); adopted {
-							adoptedFence.StartedAt = obsStartedAt
+						if obsStartedAt.IsZero() {
+							obsStartedAt = a.now()
+						}
+						if _, adoptedFence, adopted := a.tracker.AdoptVerifiedKey(req.AuthID, fp, fence, obsStartedAt); adopted {
 							fence = adoptedFence
 						} else {
 							stillTrack = false
@@ -1553,7 +1555,7 @@ func (a *application) handleQuotaFetch(raw []byte) []byte {
 	// disable or delete never leaves a provisional record in pool totals.
 	cfg, fence, matched, exists := a.tracker.PeekObservationWithExists(req.AuthID, fp, a.now())
 	status := a.inspectCommittedKey(req.AuthID, fp)
-	if status == committedAuthKeyMismatch {
+	if status == committedAuthKeyMismatch || status == committedAuthDisabledMismatch {
 		return errorEnvelope(&pluginabi.Error{
 			Code:       pluginabi.ErrorCodeRequestScoped,
 			Message:    "quota fetch superseded by configuration or credential change; retry",
@@ -1618,7 +1620,10 @@ func (a *application) handleQuotaFetch(raw []byte) []byte {
 	}
 	if trackInPool && needsAdopt {
 		obsStartedAt := fence.StartedAt
-		adoptedCfg, adoptedFence, adopted := a.tracker.AdoptVerifiedKey(req.AuthID, fp, fence, a.now())
+		if obsStartedAt.IsZero() {
+			obsStartedAt = a.now()
+		}
+		adoptedCfg, adoptedFence, adopted := a.tracker.AdoptVerifiedKey(req.AuthID, fp, fence, obsStartedAt)
 		if !adopted {
 			return errorEnvelope(&pluginabi.Error{
 				Code:       pluginabi.ErrorCodeRequestScoped,
@@ -1626,7 +1631,6 @@ func (a *application) handleQuotaFetch(raw []byte) []byte {
 				HTTPStatus: http.StatusConflict,
 			})
 		}
-		adoptedFence.StartedAt = obsStartedAt
 		cfg = adoptedCfg
 		fence = adoptedFence
 	}
@@ -1696,7 +1700,7 @@ func (a *application) handleQuotaReset(raw []byte) []byte {
 			Message: "credential is disabled in CPA",
 		})
 	}
-	if status == committedAuthKeyMismatch {
+	if status == committedAuthKeyMismatch || status == committedAuthDisabledMismatch {
 		return okEnvelope(pluginapi.QuotaResetResponse{
 			Success: false,
 			Message: "refresh was superseded by newer account state; retry",
@@ -1741,14 +1745,16 @@ func (a *application) handleQuotaReset(raw []byte) []byte {
 	}
 	if needsAdopt {
 		obsStartedAt := fence.StartedAt
-		adoptedCfg, adoptedFence, adopted := a.tracker.AdoptVerifiedKey(req.AuthID, fp, fence, a.now())
+		if obsStartedAt.IsZero() {
+			obsStartedAt = a.now()
+		}
+		adoptedCfg, adoptedFence, adopted := a.tracker.AdoptVerifiedKey(req.AuthID, fp, fence, obsStartedAt)
 		if !adopted {
 			return okEnvelope(pluginapi.QuotaResetResponse{
 				Success: false,
 				Message: "refresh was superseded by newer account state; retry",
 			})
 		}
-		adoptedFence.StartedAt = obsStartedAt
 		cfg = adoptedCfg
 		fence = adoptedFence
 	}
@@ -2190,7 +2196,11 @@ func (a *application) refreshAllAccounts(baseCtx context.Context) (int, []string
 		// committing quota/error state so a file disabled, deleted, or rotated
 		// during GetAccount is skipped (and removed from known so Prune drops it).
 		postStatus := a.inspectCommittedKey(t.authID, fp)
-		if postStatus == committedAuthDisabled {
+		if postStatus == committedAuthDisabled || postStatus == committedAuthDisabledMismatch {
+			delete(known, t.authID)
+			continue
+		}
+		if postStatus == committedAuthNotFound && !a.tracker.IsPendingRegistration(t.authID, a.now()) {
 			delete(known, t.authID)
 			continue
 		}
@@ -2283,6 +2293,7 @@ const (
 	committedAuthNotFound committedAuthStatus = iota
 	committedAuthActive
 	committedAuthDisabled
+	committedAuthDisabledMismatch
 	committedAuthKeyMismatch
 )
 
@@ -2309,19 +2320,28 @@ func (a *application) inspectCommittedKey(authID, fingerprint string) committedA
 		if id != authID {
 			continue
 		}
-		if f.Disabled {
-			return committedAuthDisabled
-		}
 		rawJSON, err := a.readAuthJSON(f)
 		if err != nil {
+			if f.Disabled {
+				return committedAuthDisabled
+			}
 			return committedAuthNotFound
 		}
 		k, _, err := juice.ExtractAPIKey(rawJSON)
 		if err != nil {
+			if f.Disabled {
+				return committedAuthDisabledMismatch
+			}
 			return committedAuthKeyMismatch
 		}
 		if juice.KeyFingerprint(k) != fingerprint {
+			if f.Disabled {
+				return committedAuthDisabledMismatch
+			}
 			return committedAuthKeyMismatch
+		}
+		if f.Disabled {
+			return committedAuthDisabled
 		}
 		return committedAuthActive
 	}
