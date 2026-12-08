@@ -912,15 +912,13 @@ func (a *application) handleModelsForAuth(raw []byte) []byte {
 		prefix := juice.SanitizeKeyPrefix(apiKey)
 		cfg, fence, matched, exists := a.tracker.PeekObservationWithExists(req.AuthID, fp, a.now())
 		status := a.inspectCommittedKey(req.AuthID, fp)
-		if status == committedAuthDisabled || status == committedAuthDisabledMismatch {
+		if a.host != nil && status != committedAuthActive && !(status == committedAuthNotFound && exists && a.tracker.IsPendingRegistration(req.AuthID, a.now())) {
 			return okEnvelope(pluginapi.ModelResponse{
 				Provider: juice.ProviderID,
 				Models:   staticJuiceModels(),
 			})
 		}
-		canTrack := status == committedAuthActive ||
-			(a.host == nil) ||
-			(status == committedAuthNotFound && exists && a.tracker.IsPendingRegistration(req.AuthID, a.now()))
+		canTrack := true
 		needsAdopt := !matched || !exists
 		if client, err := a.newClient(cfg, proxyURL, req.Host.ProxyURL, true); err == nil {
 			ctx, cancel := context.WithTimeout(baseCtx, 10*time.Second)
@@ -928,15 +926,13 @@ func (a *application) handleModelsForAuth(raw []byte) []byte {
 			if canTrack && (needsAdopt || a.tracker.ShouldRefresh(req.AuthID, a.now())) {
 				snap, accErr := client.GetAccount(ctx, apiKey)
 				postStatus := a.inspectCommittedKey(req.AuthID, fp)
-				if postStatus == committedAuthDisabled || postStatus == committedAuthDisabledMismatch {
+				if a.host != nil && postStatus != committedAuthActive && !(postStatus == committedAuthNotFound && a.tracker.IsPendingRegistration(req.AuthID, a.now())) {
 					return okEnvelope(pluginapi.ModelResponse{
 						Provider: juice.ProviderID,
 						Models:   staticJuiceModels(),
 					})
 				}
-				stillTrack := postStatus == committedAuthActive ||
-					(a.host == nil) ||
-					(postStatus == committedAuthNotFound && a.tracker.IsPendingRegistration(req.AuthID, a.now()))
+				stillTrack := true
 				if stillTrack {
 					if needsAdopt {
 						obsStartedAt := fence.StartedAt
@@ -1202,8 +1198,7 @@ func (a *application) handleExecutorExecute(raw []byte) []byte {
 
 	createCheck := func() error {
 		curCfg, curEpoch, reason, operational := a.operationalWithEpoch()
-		if !operational || (fence.Epoch != 0 && fence.Epoch != curEpoch) || curCfg.BaseURL != cfg.BaseURL ||
-			a.resolveProxyURL(curCfg, proxyURL, "", false) != effectiveProxy {
+		if !operational || a.isAwaitingHostSummary() || (fence.Epoch != 0 && fence.Epoch != curEpoch) || curCfg.BaseURL != cfg.BaseURL {
 			if reason == "" {
 				reason = "cpa-juice configuration changed; retry"
 			}
@@ -1213,12 +1208,24 @@ func (a *application) handleExecutorExecute(raw []byte) []byte {
 				Message:    reason,
 			}
 		}
-		if a.host != nil && a.inspectCommittedKey(req.AuthID, fp) != committedAuthActive {
+		liveAuthProxy := proxyURL
+		if a.host != nil {
+			st, committedProxy := a.inspectCommittedKeyWithProxy(req.AuthID, fp)
+			if st != committedAuthActive {
+				return &juice.APIError{
+					HTTPStatus:        http.StatusTooManyRequests,
+					Code:              "CREDENTIAL_INACTIVE",
+					Message:           "Juice credential is disabled, deleted, or rotated; retry with current credential",
+					RetryAfterSeconds: 1,
+				}
+			}
+			liveAuthProxy = committedProxy
+		}
+		if a.resolveProxyURL(curCfg, liveAuthProxy, "", false) != effectiveProxy {
 			return &juice.APIError{
-				HTTPStatus:        http.StatusTooManyRequests,
-				Code:              "CREDENTIAL_INACTIVE",
-				Message:           "Juice credential is disabled, deleted, or rotated; retry with current credential",
-				RetryAfterSeconds: 1,
+				HTTPStatus: http.StatusServiceUnavailable,
+				Code:       "PLUGIN_DISABLED",
+				Message:    "cpa-juice proxy configuration changed; retry",
 			}
 		}
 		return nil
@@ -1461,8 +1468,7 @@ func (a *application) handleExecutorExecuteStream(raw []byte) []byte {
 	}
 	createCheck := func() error {
 		curCfg, curEpoch, reason, operational := a.operationalWithEpoch()
-		if !operational || (fence.Epoch != 0 && fence.Epoch != curEpoch) || curCfg.BaseURL != cfg.BaseURL ||
-			a.resolveProxyURL(curCfg, proxyURL, "", false) != effectiveProxy {
+		if !operational || a.isAwaitingHostSummary() || (fence.Epoch != 0 && fence.Epoch != curEpoch) || curCfg.BaseURL != cfg.BaseURL {
 			if reason == "" {
 				reason = "cpa-juice configuration changed; retry"
 			}
@@ -1472,12 +1478,24 @@ func (a *application) handleExecutorExecuteStream(raw []byte) []byte {
 				Message:    reason,
 			}
 		}
-		if a.host != nil && a.inspectCommittedKey(req.AuthID, fp) != committedAuthActive {
+		liveAuthProxy := proxyURL
+		if a.host != nil {
+			st, committedProxy := a.inspectCommittedKeyWithProxy(req.AuthID, fp)
+			if st != committedAuthActive {
+				return &juice.APIError{
+					HTTPStatus:        http.StatusTooManyRequests,
+					Code:              "CREDENTIAL_INACTIVE",
+					Message:           "Juice credential is disabled, deleted, or rotated; retry with current credential",
+					RetryAfterSeconds: 1,
+				}
+			}
+			liveAuthProxy = committedProxy
+		}
+		if a.resolveProxyURL(curCfg, liveAuthProxy, "", false) != effectiveProxy {
 			return &juice.APIError{
-				HTTPStatus:        http.StatusTooManyRequests,
-				Code:              "CREDENTIAL_INACTIVE",
-				Message:           "Juice credential is disabled, deleted, or rotated; retry with current credential",
-				RetryAfterSeconds: 1,
+				HTTPStatus: http.StatusServiceUnavailable,
+				Code:       "PLUGIN_DISABLED",
+				Message:    "cpa-juice proxy configuration changed; retry",
 			}
 		}
 		return nil
@@ -2233,10 +2251,18 @@ func (a *application) handleAddAccount(baseCtx context.Context, body []byte) []b
 		if _, authFence, adopted := a.tracker.AdoptVerifiedKey(fileName, fp, preFence, a.now()); adopted {
 			authFence.Epoch = origEpoch
 			authFence.CheckedAt = reqStartedAt
-			st, _ = a.tracker.RecordAccount(fileName, label, prefix, fp, snap, authFence, a.now())
+			if recSt, accepted := a.tracker.RecordAccount(fileName, label, prefix, fp, snap, authFence, a.now()); accepted {
+				st = recSt
+			} else if curSt, ok := a.tracker.GetForKey(fileName, fp, origEpoch, a.now()); ok {
+				st = curSt
+			} else {
+				st = juice.BuildAccountState(fileName, label, prefix, &snap, cfg, a.now())
+			}
 			a.tracker.MarkPendingRegistration(fileName, a.now().Add(15*time.Second))
+		} else if curSt, ok := a.tracker.GetForKey(fileName, fp, origEpoch, a.now()); ok {
+			st = curSt
 		} else {
-			st, _ = a.tracker.Get(fileName, a.now())
+			st = juice.BuildAccountState(fileName, label, prefix, &snap, cfg, a.now())
 		}
 	}
 	a.mu.RUnlock()
@@ -2453,13 +2479,20 @@ func (a *application) refreshAccountAsync(cfg juice.Config, origFence juice.Writ
 		defer func() {
 			_ = recover()
 		}()
-		if origFence.Epoch != 0 && origFence.Epoch != a.tracker.Epoch() {
+		curCfg, curEpoch, _, operational := a.operationalWithEpoch()
+		if !operational || a.isAwaitingHostSummary() || (origFence.Epoch != 0 && origFence.Epoch != curEpoch) {
 			return
 		}
-		if a.host != nil && a.inspectCommittedKey(authID, fp) != committedAuthActive {
-			return
+		liveAuthProxy := ""
+		if a.host != nil {
+			st, committedProxy := a.inspectCommittedKeyWithProxy(authID, fp)
+			if st != committedAuthActive {
+				return
+			}
+			liveAuthProxy = committedProxy
 		}
-		client, err := juice.NewClientWithProxy(cfg.BaseURL, effectiveProxy)
+		freshProxy := a.resolveProxyURL(curCfg, liveAuthProxy, "", false)
+		client, err := juice.NewClientWithProxy(curCfg.BaseURL, freshProxy)
 		if err != nil {
 			return
 		}
@@ -2494,14 +2527,21 @@ const (
 // inspectCommittedKey checks CPA's committed auth store for authID and compares
 // its key fingerprint and disabled state.
 func (a *application) inspectCommittedKey(authID, fingerprint string) committedAuthStatus {
+	st, _ := a.inspectCommittedKeyWithProxy(authID, fingerprint)
+	return st
+}
+
+// inspectCommittedKeyWithProxy checks CPA's committed auth store for authID and
+// returns both its status and the current on-disk per-auth proxy_url.
+func (a *application) inspectCommittedKeyWithProxy(authID, fingerprint string) (committedAuthStatus, string) {
 	if authID == "" || fingerprint == "" || a.host == nil {
-		return committedAuthNotFound
+		return committedAuthNotFound, ""
 	}
 	var listResp struct {
 		Files []pluginapi.HostAuthFileEntry `json:"files"`
 	}
 	if err := a.host(pluginabi.MethodHostAuthList, struct{}{}, &listResp); err != nil {
-		return committedAuthUnreadable
+		return committedAuthUnreadable, ""
 	}
 	for _, f := range listResp.Files {
 		if !strings.EqualFold(f.Provider, juice.ProviderID) && !strings.EqualFold(f.Type, juice.ProviderID) {
@@ -2517,30 +2557,30 @@ func (a *application) inspectCommittedKey(authID, fingerprint string) committedA
 		rawJSON, err := a.readAuthJSON(f)
 		if err != nil {
 			if os.IsNotExist(err) {
-				return committedAuthNotFound
+				return committedAuthNotFound, ""
 			}
-			return committedAuthUnreadable
+			return committedAuthUnreadable, ""
 		}
 		parsed, isJuice, err := juice.ParseStoredAuth(rawJSON)
 		if err != nil || !isJuice {
 			if f.Disabled {
-				return committedAuthDisabledMismatch
+				return committedAuthDisabledMismatch, ""
 			}
-			return committedAuthKeyMismatch
+			return committedAuthKeyMismatch, ""
 		}
 		disabled := f.Disabled || parsed.Disabled
 		if juice.KeyFingerprint(parsed.APIKey) != fingerprint {
 			if disabled {
-				return committedAuthDisabledMismatch
+				return committedAuthDisabledMismatch, ""
 			}
-			return committedAuthKeyMismatch
+			return committedAuthKeyMismatch, ""
 		}
 		if disabled {
-			return committedAuthDisabled
+			return committedAuthDisabled, parsed.ProxyURL
 		}
-		return committedAuthActive
+		return committedAuthActive, parsed.ProxyURL
 	}
-	return committedAuthNotFound
+	return committedAuthNotFound, ""
 }
 
 // verifyCommittedKey checks CPA's committed auth store to distinguish a real

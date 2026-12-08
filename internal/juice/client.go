@@ -619,6 +619,7 @@ func (c *Client) CreateGenerationWithCheck(ctx context.Context, apiKey string, r
 		var guardErr atomic.Pointer[error]
 		var wroteBody atomic.Bool
 		var bodyGuard func() error
+		var stopWatch func()
 		if canAttempt != nil {
 			if checkErr := canAttempt(); checkErr != nil {
 				if ambiguous {
@@ -627,6 +628,9 @@ func (c *Client) CreateGenerationWithCheck(ctx context.Context, apiKey string, r
 				return Generation{}, checkErr
 			}
 			attemptCtx, cancelAttempt = context.WithCancel(ctx)
+			wroteDone := make(chan struct{})
+			var closeWroteOnce sync.Once
+			markWroteDone := func() { closeWroteOnce.Do(func() { close(wroteDone) }) }
 			bodyGuard = func() error {
 				if g := guardErr.Load(); g != nil {
 					return *g
@@ -646,13 +650,43 @@ func (c *Client) CreateGenerationWithCheck(ctx context.Context, apiKey string, r
 						cancelAttempt()
 					}
 				},
+				WroteRequest: func(httptrace.WroteRequestInfo) {
+					markWroteDone()
+				},
 			}
 			attemptCtx = httptrace.WithClientTrace(attemptCtx, trace)
+			// Poll eligibility while a POST is queued/blocked (e.g. HTTP/2 send
+			// credit or slow dial) until WroteRequest finishes or attempt ends.
+			watchDone := make(chan struct{})
+			go func() {
+				defer close(watchDone)
+				ticker := time.NewTicker(50 * time.Millisecond)
+				defer ticker.Stop()
+				for {
+					select {
+					case <-wroteDone:
+						return
+					case <-attemptCtx.Done():
+						return
+					case <-ticker.C:
+						if err := canAttempt(); err != nil {
+							guardErr.CompareAndSwap(nil, &err)
+							cancelAttempt()
+							return
+						}
+					}
+				}
+			}()
+			stopWatch = func() {
+				markWroteDone()
+				cancelAttempt()
+				<-watchDone
+			}
 		}
 
 		raw, reqID, err := c.doRawBytesGuarded(attemptCtx, http.MethodPost, "/v1/generations", apiKey, idempotencyKey, encoded, bodyGuard)
-		if cancelAttempt != nil {
-			cancelAttempt()
+		if stopWatch != nil {
+			stopWatch()
 		}
 		if gErr := guardErr.Load(); gErr != nil && err != nil {
 			if ambiguous || wroteBody.Load() {
