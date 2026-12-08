@@ -56,6 +56,7 @@ type accountRecord struct {
 	lastVerifiedAt           time.Time // timestamp of last verified RecordAccount/RecordAPIError (not provisional adoption)
 	serverCooldownUntil      time.Time
 	pendingRegistrationUntil time.Time // grace window after handleAddAccount before CPA watcher ingests file
+	hasAccountSnapshot       bool      // true once RecordAccount succeeded for the current credVersion
 	needsReconcile           bool      // true after ambiguous create/snapshot overlap until a fresh RecordAccount arrives
 	prunedPending            bool      // removed/disabled in CPA while an in-flight reservation finishes; excluded from Summary
 	reservations             map[string]*reservationEntry
@@ -186,6 +187,7 @@ func (t *Tracker) RecordAuthoritativeKey(authID, fingerprint string, now time.Ti
 		rec.credVersion++
 		rec.keyFingerprint = fingerprint
 		rec.serverCooldownUntil = time.Time{}
+		rec.hasAccountSnapshot = false
 		rec.needsReconcile = false
 		rec.watermark = now
 		rec.state = AccountState{
@@ -235,22 +237,26 @@ func (t *Tracker) GetForKey(authID, fingerprint string, expectedEpoch uint64, no
 }
 
 // GetVerifiedForFence atomically verifies that authID matches fingerprint,
-// fence.Epoch, and fence.CredVersion AND already holds a verified snapshot
-// (preventing returning an unverified zero balance after A->B->A rotation).
+// fence.Epoch, fence.CredVersion, and the prune fence AND already holds a
+// verified get_account snapshot (preventing unverified zero quota after
+// A->B->A rotation, 429-only records, or mid-fetch prune).
 func (t *Tracker) GetVerifiedForFence(authID, fingerprint string, fence WriteFence, now time.Time) (AccountState, bool) {
 	t.mu.RLock()
 	defer t.mu.RUnlock()
 	if fence.Epoch != 0 && fence.Epoch != t.epoch {
 		return AccountState{}, false
 	}
+	if t.isFencedByPruneLocked(authID, fence) {
+		return AccountState{}, false
+	}
 	rec, ok := t.accounts[authID]
-	if !ok || fingerprint == "" || rec.keyFingerprint != fingerprint {
+	if !ok || rec.prunedPending || fingerprint == "" || rec.keyFingerprint != fingerprint {
 		return AccountState{}, false
 	}
 	if fence.CredVersion != 0 && rec.credVersion != fence.CredVersion {
 		return AccountState{}, false
 	}
-	if rec.lastVerifiedAt.IsZero() || rec.state.State == StateUnknown {
+	if !rec.hasAccountSnapshot || rec.lastVerifiedAt.IsZero() || rec.state.State == StateUnknown {
 		return AccountState{}, false
 	}
 	return t.effectiveStateLocked(rec, now), true
@@ -417,6 +423,7 @@ func (t *Tracker) adoptKeyWithFence(authID, fingerprint string, preFence WriteFe
 		rec.credVersion++
 		rec.keyFingerprint = fingerprint
 		rec.serverCooldownUntil = time.Time{}
+		rec.hasAccountSnapshot = false
 		rec.needsReconcile = false
 		rec.prunedPending = false
 		rec.watermark = now
@@ -477,6 +484,7 @@ func (t *Tracker) RecordAccount(authID, label, keyPrefix, fingerprint string, sn
 	}
 	rec.watermark = startedAt
 	rec.lastVerifiedAt = startedAt
+	rec.hasAccountSnapshot = true
 	rec.needsReconcile = false
 	rec.prunedPending = false
 

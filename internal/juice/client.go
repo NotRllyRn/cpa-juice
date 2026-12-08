@@ -638,16 +638,8 @@ func (c *Client) CreateGenerationWithCheck(ctx context.Context, apiKey string, r
 		var cancelAttempt context.CancelFunc
 		var guardErr atomic.Pointer[error]
 		var wroteBody atomic.Bool
-		var bodyGuard func() error
-		if canAttempt != nil {
-			if checkErr := canAttempt(); checkErr != nil {
-				if ambiguous {
-					return Generation{}, &AmbiguousCreateError{Cause: checkErr}
-				}
-				return Generation{}, checkErr
-			}
-			attemptCtx, cancelAttempt = context.WithCancel(ctx)
-			bodyGuard = func() error {
+		bodyGuard := func() error {
+			if canAttempt != nil {
 				if g := guardErr.Load(); g != nil {
 					return *g
 				}
@@ -656,9 +648,18 @@ func (c *Client) CreateGenerationWithCheck(ctx context.Context, apiKey string, r
 					cancelAttempt()
 					return err
 				}
-				wroteBody.Store(true)
-				return nil
 			}
+			wroteBody.Store(true)
+			return nil
+		}
+		if canAttempt != nil {
+			if checkErr := canAttempt(); checkErr != nil {
+				if ambiguous {
+					return Generation{}, &AmbiguousCreateError{Cause: checkErr}
+				}
+				return Generation{}, checkErr
+			}
+			attemptCtx, cancelAttempt = context.WithCancel(ctx)
 			trace := &httptrace.ClientTrace{
 				GetConn: func(string) {
 					if err := canAttempt(); err != nil {
@@ -713,7 +714,10 @@ func (c *Client) CreateGenerationWithCheck(ctx context.Context, apiKey string, r
 
 		lastErr = err
 		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) || ctx.Err() != nil {
-			return Generation{}, &AmbiguousCreateError{Cause: err}
+			if ambiguous || wroteBody.Load() {
+				return Generation{}, &AmbiguousCreateError{Cause: err}
+			}
+			return Generation{}, err
 		}
 		if isRetryableCreateError(err) {
 			ambiguous = true

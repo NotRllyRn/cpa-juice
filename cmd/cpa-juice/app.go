@@ -1236,24 +1236,6 @@ func (a *application) handleExecutorExecute(raw []byte) []byte {
 	}
 
 	createCheck := func() error {
-		if !a.isHostCallbackAlive(req.HostCallbackID) {
-			return &juice.APIError{
-				HTTPStatus: 499,
-				Code:       "CLIENT_DISCONNECTED",
-				Message:    "request canceled",
-			}
-		}
-		curCfg, curEpoch, curHostProxy, awaiting, reason, operational := a.operationalHostSnapshot()
-		if !operational || awaiting || (fence.Epoch != 0 && fence.Epoch != curEpoch) || curCfg.BaseURL != cfg.BaseURL {
-			if reason == "" {
-				reason = "cpa-juice configuration changed; retry"
-			}
-			return &juice.APIError{
-				HTTPStatus: http.StatusServiceUnavailable,
-				Code:       "PLUGIN_DISABLED",
-				Message:    reason,
-			}
-		}
 		liveAuthProxy := proxyURL
 		if a.host != nil {
 			st, committedProxy := a.inspectCommittedKeyWithProxy(req.AuthID, fp)
@@ -1267,11 +1249,29 @@ func (a *application) handleExecutorExecute(raw []byte) []byte {
 			}
 			liveAuthProxy = committedProxy
 		}
+		curCfg, curEpoch, curHostProxy, awaiting, reason, operational := a.operationalHostSnapshot()
+		if !operational || awaiting || (fence.Epoch != 0 && fence.Epoch != curEpoch) || curCfg.BaseURL != cfg.BaseURL {
+			if reason == "" {
+				reason = "cpa-juice configuration changed; retry"
+			}
+			return &juice.APIError{
+				HTTPStatus: http.StatusServiceUnavailable,
+				Code:       "PLUGIN_DISABLED",
+				Message:    reason,
+			}
+		}
 		if a.resolveProxyURL(curCfg, liveAuthProxy, curHostProxy, true) != effectiveProxy {
 			return &juice.APIError{
 				HTTPStatus: http.StatusServiceUnavailable,
 				Code:       "PLUGIN_DISABLED",
 				Message:    "cpa-juice proxy configuration changed; retry",
+			}
+		}
+		if !a.isHostCallbackAlive(req.HostCallbackID) {
+			return &juice.APIError{
+				HTTPStatus: 499,
+				Code:       "CLIENT_DISCONNECTED",
+				Message:    "request canceled",
 			}
 		}
 		return nil
@@ -1513,24 +1513,6 @@ func (a *application) handleExecutorExecuteStream(raw []byte) []byte {
 		Wait:   "none",
 	}
 	createCheck := func() error {
-		if !a.isHostCallbackAlive(req.HostCallbackID) {
-			return &juice.APIError{
-				HTTPStatus: 499,
-				Code:       "CLIENT_DISCONNECTED",
-				Message:    "request canceled",
-			}
-		}
-		curCfg, curEpoch, curHostProxy, awaiting, reason, operational := a.operationalHostSnapshot()
-		if !operational || awaiting || (fence.Epoch != 0 && fence.Epoch != curEpoch) || curCfg.BaseURL != cfg.BaseURL {
-			if reason == "" {
-				reason = "cpa-juice configuration changed; retry"
-			}
-			return &juice.APIError{
-				HTTPStatus: http.StatusServiceUnavailable,
-				Code:       "PLUGIN_DISABLED",
-				Message:    reason,
-			}
-		}
 		liveAuthProxy := proxyURL
 		if a.host != nil {
 			st, committedProxy := a.inspectCommittedKeyWithProxy(req.AuthID, fp)
@@ -1544,11 +1526,29 @@ func (a *application) handleExecutorExecuteStream(raw []byte) []byte {
 			}
 			liveAuthProxy = committedProxy
 		}
+		curCfg, curEpoch, curHostProxy, awaiting, reason, operational := a.operationalHostSnapshot()
+		if !operational || awaiting || (fence.Epoch != 0 && fence.Epoch != curEpoch) || curCfg.BaseURL != cfg.BaseURL {
+			if reason == "" {
+				reason = "cpa-juice configuration changed; retry"
+			}
+			return &juice.APIError{
+				HTTPStatus: http.StatusServiceUnavailable,
+				Code:       "PLUGIN_DISABLED",
+				Message:    reason,
+			}
+		}
 		if a.resolveProxyURL(curCfg, liveAuthProxy, curHostProxy, true) != effectiveProxy {
 			return &juice.APIError{
 				HTTPStatus: http.StatusServiceUnavailable,
 				Code:       "PLUGIN_DISABLED",
 				Message:    "cpa-juice proxy configuration changed; retry",
+			}
+		}
+		if !a.isHostCallbackAlive(req.HostCallbackID) {
+			return &juice.APIError{
+				HTTPStatus: 499,
+				Code:       "CLIENT_DISCONNECTED",
+				Message:    "request canceled",
 			}
 		}
 		return nil
@@ -2370,7 +2370,11 @@ func (a *application) handleAddAccount(baseCtx context.Context, body []byte) []b
 }
 
 func (a *application) refreshAllAccounts(baseCtx context.Context) (int, []string) {
-	if a.isAwaitingHostSummary() {
+	listCfg, listEpoch, _, awaiting, reason, okOp := a.operationalHostSnapshot()
+	if !okOp {
+		return 0, []string{reason}
+	}
+	if awaiting {
 		return 0, []string{"CPA host configuration refresh in progress; retry"}
 	}
 	listStartedAt := a.now()
@@ -2467,7 +2471,7 @@ func (a *application) refreshAllAccounts(baseCtx context.Context) (int, []string
 			continue
 		}
 		curCfg, curEpoch, curHostProxy, awaiting, _, okOp := a.operationalHostSnapshot()
-		if !okOp || awaiting || (fence.Epoch != 0 && fence.Epoch != curEpoch) || curCfg.BaseURL != obsCfg.BaseURL {
+		if !okOp || awaiting || curEpoch != listEpoch || curCfg.BaseURL != listCfg.BaseURL || (fence.Epoch != 0 && fence.Epoch != curEpoch) || curCfg.BaseURL != obsCfg.BaseURL {
 			completedInventory = false
 			break
 		}
@@ -2549,10 +2553,6 @@ func (a *application) refreshAccountAsync(cfg juice.Config, origFence juice.Writ
 		defer func() {
 			_ = recover()
 		}()
-		curCfg, curEpoch, _, operational := a.operationalWithEpoch()
-		if !operational || a.isAwaitingHostSummary() || (origFence.Epoch != 0 && origFence.Epoch != curEpoch) {
-			return
-		}
 		liveAuthProxy := ""
 		if a.host != nil {
 			st, committedProxy := a.inspectCommittedKeyWithProxy(authID, fp)
@@ -2561,7 +2561,11 @@ func (a *application) refreshAccountAsync(cfg juice.Config, origFence juice.Writ
 			}
 			liveAuthProxy = committedProxy
 		}
-		freshProxy := a.resolveProxyURL(curCfg, liveAuthProxy, "", false)
+		curCfg, curEpoch, curHostProxy, awaiting, _, operational := a.operationalHostSnapshot()
+		if !operational || awaiting || (origFence.Epoch != 0 && origFence.Epoch != curEpoch) {
+			return
+		}
+		freshProxy := a.resolveProxyURL(curCfg, liveAuthProxy, curHostProxy, true)
 		client, err := juice.NewClientWithProxy(curCfg.BaseURL, freshProxy)
 		if err != nil {
 			return

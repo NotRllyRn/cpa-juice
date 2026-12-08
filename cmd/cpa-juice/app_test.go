@@ -2163,6 +2163,11 @@ func TestRound17PlaygroundSlotMidPostDebitDupNullLegacyProxyAndRollbackResume(t 
 		return nil
 	})
 	defer aDisGrace.stop()
+	_ = callApp(t, aDisGrace, pluginabi.MethodPluginRegister, map[string]any{
+		"schema_version": pluginabi.SchemaVersion,
+		"config_yaml":    []byte("enabled: true\n"),
+	})
+	aDisGrace.recordHostSummary(pluginapi.HostConfigSummary{})
 	_, fDG35, _ := aDisGrace.tracker.BeginObservation("dis-grace.json", juice.KeyFingerprint("ms_live_dis_grace_key_1234"), time.Now())
 	aDisGrace.tracker.RecordAccount("dis-grace.json", "dg", "ms_live_dg", juice.KeyFingerprint("ms_live_dis_grace_key_1234"), juice.AccountSnapshot{
 		Enabled: true,
@@ -2225,6 +2230,11 @@ func TestRound17PlaygroundSlotMidPostDebitDupNullLegacyProxyAndRollbackResume(t 
 		return nil
 	})
 	defer aRepGrace.stop()
+	_ = callApp(t, aRepGrace, pluginabi.MethodPluginRegister, map[string]any{
+		"schema_version": pluginabi.SchemaVersion,
+		"config_yaml":    []byte("enabled: true\n"),
+	})
+	aRepGrace.recordHostSummary(pluginapi.HostConfigSummary{})
 	_, fRep, _ := aRepGrace.tracker.BeginObservation("rep.json", juice.KeyFingerprint("ms_live_new_replace_k2_123"), time.Now())
 	aRepGrace.tracker.RecordAccount("rep.json", "rep", "ms_live_k2", juice.KeyFingerprint("ms_live_new_replace_k2_123"), juice.AccountSnapshot{
 		Enabled: true,
@@ -2465,6 +2475,30 @@ func TestRound17PlaygroundSlotMidPostDebitDupNullLegacyProxyAndRollbackResume(t 
 	peDisc := juice.MapErrorToPluginError(&juice.APIError{HTTPStatus: 499, Code: "CLIENT_DISCONNECTED", Message: "request canceled"}, juice.DefaultConfig(), false)
 	if peDisc.Code != pluginabi.ErrorCodeConnectionLifecycle || peDisc.HTTPStatus != 499 {
 		t.Fatalf("CLIENT_DISCONNECTED mapped unexpectedly: %+v", peDisc)
+	}
+
+	// Round 45 regressions:
+	// 1. GetVerifiedForFence rejects 429-only records (no get_account snapshot yet) and prunedPending records.
+	tr45 := juice.NewTracker(juice.DefaultConfig())
+	now45 := time.Now()
+	_, f45, _ := tr45.BeginObservation("rl-only.json", "fp-45", now45)
+	tr45.RecordAPIError("rl-only.json", "fp-45", &juice.APIError{HTTPStatus: 429, WireCode: "TOO_MANY_REQUESTS", RetryAfterSeconds: 10}, f45, now45.Add(time.Second))
+	if _, ok := tr45.GetVerifiedForFence("rl-only.json", "fp-45", f45, now45.Add(2*time.Second)); ok {
+		t.Fatal("GetVerifiedForFence accepted 429-only record with zero-value credits")
+	}
+	// Prune-fenced fallback must also be rejected.
+	_, f45p, _ := tr45.BeginObservation("pruned-fb.json", "fp-45p", now45)
+	tr45.RecordAccount("pruned-fb.json", "p", "ms_live_p", "fp-45p", juice.AccountSnapshot{
+		Enabled: true,
+		Credits: juice.AccountCredits{AvailableUSD: 3, BalanceUSD: 3, EstimatedPerDesignUSD: 0.6, DesignsLeft: 5},
+	}, f45p, now45)
+	if !tr45.TryReserve("pruned-fb.json", "j45", f45p, now45.Add(time.Second)) {
+		t.Fatal("expected TryReserve")
+	}
+	ep45, ls45, _ := tr45.BeginInventorySnapshot()
+	tr45.Prune(map[string]struct{}{}, ep45, ls45, now45.Add(2*time.Second))
+	if _, ok := tr45.GetVerifiedForFence("pruned-fb.json", "fp-45p", f45p, now45.Add(3*time.Second)); ok {
+		t.Fatal("GetVerifiedForFence bypassed prune fence for prunedPending credential")
 	}
 }
 
