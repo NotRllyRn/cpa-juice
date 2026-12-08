@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -556,9 +557,19 @@ func readRegularFileLimited(path string, maxBytes int64) ([]byte, error) {
 	return data, nil
 }
 
-func canonicalJSONHash(raw []byte) string {
+func decodeJSONPreserveNumbers(raw []byte) (any, error) {
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.UseNumber()
 	var v any
-	if err := json.Unmarshal(raw, &v); err != nil {
+	if err := dec.Decode(&v); err != nil {
+		return nil, err
+	}
+	return v, nil
+}
+
+func canonicalJSONHash(raw []byte) string {
+	v, err := decodeJSONPreserveNumbers(raw)
+	if err != nil {
 		return ""
 	}
 	canon, err := json.Marshal(v)
@@ -594,11 +605,12 @@ func isPathWithinDir(filePath, rootDir string) bool {
 }
 
 func jsonBytesEqual(a, b []byte) bool {
-	var va, vb any
-	if err := json.Unmarshal(a, &va); err != nil {
+	va, err := decodeJSONPreserveNumbers(a)
+	if err != nil {
 		return false
 	}
-	if err := json.Unmarshal(b, &vb); err != nil {
+	vb, err := decodeJSONPreserveNumbers(b)
+	if err != nil {
 		return false
 	}
 	return reflect.DeepEqual(va, vb)
@@ -1754,7 +1766,7 @@ func (a *application) handleAddAccount(baseCtx context.Context, body []byte) []b
 						authID = f.Name
 					}
 					var st juice.AccountState
-					if origEpoch == a.tracker.Epoch() {
+					if !f.Disabled && origEpoch == a.tracker.Epoch() {
 						_, fence, matched := a.tracker.BeginObservation(authID, fp, reqStartedAt)
 						if matched {
 							fence.Epoch = origEpoch
@@ -1767,6 +1779,7 @@ func (a *application) handleAddAccount(baseCtx context.Context, body []byte) []b
 						"file":           f.Name,
 						"path":           f.Path,
 						"already_exists": true,
+						"disabled":       f.Disabled,
 						"account":        st,
 					})
 				}

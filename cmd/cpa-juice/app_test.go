@@ -1590,4 +1590,45 @@ func TestRound17PlaygroundSlotMidPostDebitDupNullLegacyProxyAndRollbackResume(t 
 	if got := aProxy.resolveProxyURL(juice.DefaultConfig(), "", "", false); got != "http://127.0.0.1:8888" {
 		t.Fatalf("call without req.Host should still use cachedHostProxy, got %q", got)
 	}
+
+	// 10. Round 26 regressions:
+	// - Large integer precision (>2^53) preserved in canonicalJSONHash and jsonBytesEqual.
+	big1 := []byte(`{"type":"juice","api_key":"ms_live_big_int_1234567","external_id":9007199254740992}`)
+	big2 := []byte(`{"type":"juice","api_key":"ms_live_big_int_1234567","external_id":9007199254740993}`)
+	if canonicalJSONHash(big1) == canonicalJSONHash(big2) || jsonBytesEqual(big1, big2) {
+		t.Fatal("large integer difference lost in canonicalJSONHash / jsonBytesEqual")
+	}
+	// - Adding a duplicate key for a disabled CPA credential must NOT add it to pool totals.
+	srvDis := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"jsonrpc":"2.0","id":1,"result":{"structuredContent":{"auth":{"type":"api_key","id":"k_dis","name":"dis","prefix":"ms_live_dis"},"enabled":true,"active_jobs":0,"limits":{"max_active_jobs":12},"credits":{"available_usd":3,"balance_usd":3,"held_usd":0,"in_flight_designs":0,"estimated_per_design_usd":0.6,"designs_left":5,"billing_exempt":false}}}}`))
+	}))
+	defer srvDis.Close()
+	aDis := newApplication(func(method string, payload any, dst any) error {
+		switch method {
+		case pluginabi.MethodHostAuthList:
+			return json.Unmarshal([]byte(`{"files":[{"id":"dis.json","name":"dis.json","provider":"juice","type":"juice","disabled":true,"auth_index":"idx-d"}]}`), dst)
+		case pluginabi.MethodHostAuthGet:
+			return json.Unmarshal([]byte(`{"json":{"type":"juice","api_key":"ms_live_disabled_key_12345"}}`), dst)
+		}
+		return nil
+	})
+	defer aDis.stop()
+	_ = callApp(t, aDis, pluginabi.MethodPluginRegister, map[string]any{
+		"schema_version": pluginabi.SchemaVersion,
+		"config_yaml":    []byte("enabled: true\nbase_url: " + srvDis.URL + "\n"),
+	})
+	disEnv := callApp(t, aDis, pluginabi.MethodManagementHandle, pluginapi.ManagementRequest{
+		Method: http.MethodPost,
+		Path:   "/v0/management/cpa-juice/accounts",
+		Body:   []byte(`{"api_key":"ms_live_disabled_key_12345"}`),
+	})
+	var mrDis pluginapi.ManagementResponse
+	_ = json.Unmarshal(disEnv.Result, &mrDis)
+	if mrDis.StatusCode != http.StatusOK || !strings.Contains(string(mrDis.Body), `"already_exists":true`) {
+		t.Fatalf("expected idempotent 200 for disabled duplicate, got %d: %s", mrDis.StatusCode, string(mrDis.Body))
+	}
+	if sum := aDis.tracker.Summary(time.Now()); sum.TotalAccounts != 0 {
+		t.Fatalf("duplicate add put disabled CPA credential back in pool totals: %+v", sum)
+	}
 }
