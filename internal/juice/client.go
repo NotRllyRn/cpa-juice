@@ -617,6 +617,8 @@ func (c *Client) CreateGenerationWithCheck(ctx context.Context, apiKey string, r
 		attemptCtx := ctx
 		var cancelAttempt context.CancelFunc
 		var guardErr atomic.Pointer[error]
+		var wroteBody atomic.Bool
+		var bodyGuard func() error
 		if canAttempt != nil {
 			if checkErr := canAttempt(); checkErr != nil {
 				if ambiguous {
@@ -625,6 +627,18 @@ func (c *Client) CreateGenerationWithCheck(ctx context.Context, apiKey string, r
 				return Generation{}, checkErr
 			}
 			attemptCtx, cancelAttempt = context.WithCancel(ctx)
+			bodyGuard = func() error {
+				if g := guardErr.Load(); g != nil {
+					return *g
+				}
+				if err := canAttempt(); err != nil {
+					guardErr.CompareAndSwap(nil, &err)
+					cancelAttempt()
+					return err
+				}
+				wroteBody.Store(true)
+				return nil
+			}
 			trace := &httptrace.ClientTrace{
 				GetConn: func(string) {
 					if err := canAttempt(); err != nil {
@@ -636,12 +650,12 @@ func (c *Client) CreateGenerationWithCheck(ctx context.Context, apiKey string, r
 			attemptCtx = httptrace.WithClientTrace(attemptCtx, trace)
 		}
 
-		raw, reqID, err := c.doRawBytes(attemptCtx, http.MethodPost, "/v1/generations", apiKey, idempotencyKey, encoded)
+		raw, reqID, err := c.doRawBytesGuarded(attemptCtx, http.MethodPost, "/v1/generations", apiKey, idempotencyKey, encoded, bodyGuard)
 		if cancelAttempt != nil {
 			cancelAttempt()
 		}
 		if gErr := guardErr.Load(); gErr != nil && err != nil {
-			if ambiguous {
+			if ambiguous || wroteBody.Load() {
 				return Generation{}, &AmbiguousCreateError{Cause: *gErr}
 			}
 			return Generation{}, *gErr
@@ -995,14 +1009,43 @@ func (c *Client) doJSON(ctx context.Context, method, path, apiKey, idempotencyKe
 	return nil
 }
 
+type guardedBodyReader struct {
+	r       *bytes.Reader
+	check   func() error
+	checked bool
+}
+
+func (g *guardedBodyReader) Read(p []byte) (int, error) {
+	if !g.checked {
+		g.checked = true
+		if g.check != nil {
+			if err := g.check(); err != nil {
+				return 0, err
+			}
+		}
+	}
+	return g.r.Read(p)
+}
+
 func (c *Client) doRawBytes(ctx context.Context, method, path, apiKey, idempotencyKey string, encoded []byte) ([]byte, string, error) {
+	return c.doRawBytesGuarded(ctx, method, path, apiKey, idempotencyKey, encoded, nil)
+}
+
+func (c *Client) doRawBytesGuarded(ctx context.Context, method, path, apiKey, idempotencyKey string, encoded []byte, beforeBody func() error) ([]byte, string, error) {
 	var reader io.Reader
 	if len(encoded) > 0 {
-		reader = bytes.NewReader(encoded)
+		if beforeBody != nil {
+			reader = &guardedBodyReader{r: bytes.NewReader(encoded), check: beforeBody}
+		} else {
+			reader = bytes.NewReader(encoded)
+		}
 	}
 	req, err := http.NewRequestWithContext(ctx, method, c.baseURL+path, reader)
 	if err != nil {
 		return nil, "", err
+	}
+	if len(encoded) > 0 {
+		req.ContentLength = int64(len(encoded))
 	}
 	// Disable transparent net/http retries so every POST attempt passes through
 	// our explicit retry loop and pre-attempt credential/enabled eligibility check.

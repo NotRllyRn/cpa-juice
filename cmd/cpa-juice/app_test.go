@@ -2426,6 +2426,21 @@ func TestRound17PlaygroundSlotMidPostDebitDupNullLegacyProxyAndRollbackResume(t 
 	if probeHits.Load() != 0 {
 		t.Fatalf("background probes called Juice %d times for disk-disabled key", probeHits.Load())
 	}
+
+	// Round 41 regression: GetForKey atomically checks fingerprint + epoch and rejects mismatched key.
+	trGK := juice.NewTracker(juice.DefaultConfig())
+	nowGK := time.Now()
+	_, fGK, _ := trGK.BeginObservation("gk.json", "fp-a", nowGK)
+	trGK.RecordAccount("gk.json", "a", "ms_live_a", "fp-a", juice.AccountSnapshot{
+		Enabled: true,
+		Credits: juice.AccountCredits{AvailableUSD: 6, BalanceUSD: 6, EstimatedPerDesignUSD: 0.6, DesignsLeft: 10},
+	}, fGK, nowGK)
+	if st, ok := trGK.GetForKey("gk.json", "fp-a", trGK.Epoch(), nowGK); !ok || st.DesignsLeft != 10 {
+		t.Fatalf("GetForKey failed for matching key: ok=%v st=%+v", ok, st)
+	}
+	if _, ok := trGK.GetForKey("gk.json", "fp-b", trGK.Epoch(), nowGK); ok {
+		t.Fatal("GetForKey returned state for mismatched fingerprint")
+	}
 }
 
 func mustJSONString(s string) string {

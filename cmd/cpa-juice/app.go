@@ -928,6 +928,12 @@ func (a *application) handleModelsForAuth(raw []byte) []byte {
 			if canTrack && (needsAdopt || a.tracker.ShouldRefresh(req.AuthID, a.now())) {
 				snap, accErr := client.GetAccount(ctx, apiKey)
 				postStatus := a.inspectCommittedKey(req.AuthID, fp)
+				if postStatus == committedAuthDisabled || postStatus == committedAuthDisabledMismatch {
+					return okEnvelope(pluginapi.ModelResponse{
+						Provider: juice.ProviderID,
+						Models:   staticJuiceModels(),
+					})
+				}
 				stillTrack := postStatus == committedAuthActive ||
 					(a.host == nil) ||
 					(postStatus == committedAuthNotFound && a.tracker.IsPendingRegistration(req.AuthID, a.now()))
@@ -1196,7 +1202,8 @@ func (a *application) handleExecutorExecute(raw []byte) []byte {
 
 	createCheck := func() error {
 		curCfg, curEpoch, reason, operational := a.operationalWithEpoch()
-		if !operational || (fence.Epoch != 0 && fence.Epoch != curEpoch) || curCfg.BaseURL != cfg.BaseURL {
+		if !operational || (fence.Epoch != 0 && fence.Epoch != curEpoch) || curCfg.BaseURL != cfg.BaseURL ||
+			a.resolveProxyURL(curCfg, proxyURL, "", false) != effectiveProxy {
 			if reason == "" {
 				reason = "cpa-juice configuration changed; retry"
 			}
@@ -1222,6 +1229,7 @@ func (a *application) handleExecutorExecute(raw []byte) []byte {
 		var guardAPIErr *juice.APIError
 		if !errors.As(err, &amb) && errors.As(err, &guardAPIErr) && (guardAPIErr.Code == "CREDENTIAL_INACTIVE" || guardAPIErr.Code == "PLUGIN_DISABLED") {
 			removeIfUnknown = true
+			return errorEnvelope(juice.MapErrorToPluginError(err, cfg, false))
 		}
 		var ambig *juice.AmbiguousCreateError
 		if errors.As(err, &ambig) {
@@ -1453,7 +1461,8 @@ func (a *application) handleExecutorExecuteStream(raw []byte) []byte {
 	}
 	createCheck := func() error {
 		curCfg, curEpoch, reason, operational := a.operationalWithEpoch()
-		if !operational || (fence.Epoch != 0 && fence.Epoch != curEpoch) || curCfg.BaseURL != cfg.BaseURL {
+		if !operational || (fence.Epoch != 0 && fence.Epoch != curEpoch) || curCfg.BaseURL != cfg.BaseURL ||
+			a.resolveProxyURL(curCfg, proxyURL, "", false) != effectiveProxy {
 			if reason == "" {
 				reason = "cpa-juice configuration changed; retry"
 			}
@@ -1480,6 +1489,7 @@ func (a *application) handleExecutorExecuteStream(raw []byte) []byte {
 		if !errors.As(err, &amb) && errors.As(err, &guardAPIErr) && (guardAPIErr.Code == "CREDENTIAL_INACTIVE" || guardAPIErr.Code == "PLUGIN_DISABLED") {
 			a.tracker.ReleaseReservation(req.AuthID, resID, fence, a.now())
 			a.tracker.RemoveIfUnknown(req.AuthID, fence)
+			return errorEnvelope(juice.MapErrorToPluginError(err, cfg, false))
 		}
 		var ambig *juice.AmbiguousCreateError
 		if errors.As(err, &ambig) {
@@ -2075,9 +2085,15 @@ func (a *application) handleAddAccount(baseCtx context.Context, body []byte) []b
 						_, fence, matched := a.tracker.BeginObservation(authID, fp, reqStartedAt)
 						if matched {
 							fence.Epoch = origEpoch
-							st, _ = a.tracker.RecordAccount(authID, f.Label, prefix, fp, snap, fence, a.now())
-						} else if a.tracker.IsCurrentKey(authID, fp, origEpoch) {
-							st, _ = a.tracker.Get(authID, a.now())
+							if recSt, accepted := a.tracker.RecordAccount(authID, f.Label, prefix, fp, snap, fence, a.now()); accepted {
+								st = recSt
+							} else if curSt, ok := a.tracker.GetForKey(authID, fp, origEpoch, a.now()); ok {
+								st = curSt
+							} else {
+								st = juice.BuildAccountState(authID, f.Label, prefix, &snap, cfg, a.now())
+							}
+						} else if curSt, ok := a.tracker.GetForKey(authID, fp, origEpoch, a.now()); ok {
+							st = curSt
 						} else {
 							st = juice.BuildAccountState(authID, f.Label, prefix, &snap, cfg, a.now())
 						}
@@ -2234,9 +2250,7 @@ func (a *application) handleAddAccount(baseCtx context.Context, body []byte) []b
 					var existingState juice.AccountState
 					if !parsed.Disabled {
 						var ok bool
-						if a.tracker.IsCurrentKey(fileName, fp, origEpoch) {
-							existingState, ok = a.tracker.Get(fileName, a.now())
-						}
+						existingState, ok = a.tracker.GetForKey(fileName, fp, origEpoch, a.now())
 						if !ok {
 							existingState = juice.BuildAccountState(fileName, label, prefix, &snap, cfg, a.now())
 						}
@@ -2440,6 +2454,9 @@ func (a *application) refreshAccountAsync(cfg juice.Config, origFence juice.Writ
 			_ = recover()
 		}()
 		if origFence.Epoch != 0 && origFence.Epoch != a.tracker.Epoch() {
+			return
+		}
+		if a.host != nil && a.inspectCommittedKey(authID, fp) != committedAuthActive {
 			return
 		}
 		client, err := juice.NewClientWithProxy(cfg.BaseURL, effectiveProxy)

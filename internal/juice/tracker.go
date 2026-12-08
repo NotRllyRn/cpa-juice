@@ -219,6 +219,21 @@ func (t *Tracker) IsCurrentKey(authID, fingerprint string, expectedEpoch uint64)
 	return fingerprint != "" && rec.keyFingerprint == fingerprint
 }
 
+// GetForKey atomically verifies that authID still matches fingerprint and
+// expectedEpoch and returns its effective AccountState under a single lock.
+func (t *Tracker) GetForKey(authID, fingerprint string, expectedEpoch uint64, now time.Time) (AccountState, bool) {
+	t.mu.RLock()
+	defer t.mu.RUnlock()
+	if expectedEpoch != 0 && expectedEpoch != t.epoch {
+		return AccountState{}, false
+	}
+	rec, ok := t.accounts[authID]
+	if !ok || fingerprint == "" || rec.keyFingerprint != fingerprint {
+		return AccountState{}, false
+	}
+	return t.effectiveStateLocked(rec, now), true
+}
+
 // PeekObservation captures (Config, WriteFence, matched) WITHOUT creating or
 // mutating any account record. Use when a subsequent validation step (such as
 // an on-disk file check) may reject the request before touching pool state.
