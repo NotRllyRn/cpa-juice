@@ -1098,6 +1098,16 @@ func (a *application) handleExecutorExecute(raw []byte) []byte {
 	}
 	fp := juice.KeyFingerprint(apiKey)
 	prefix := juice.SanitizeKeyPrefix(apiKey)
+	// Verify credential is active in CPA/disk BEFORE BeginObservation so a
+	// disabled or deleted untracked key never inserts a phantom pool record.
+	if a.host != nil && a.inspectCommittedKey(req.AuthID, fp) != committedAuthActive {
+		return errorEnvelope(&pluginabi.Error{
+			Code:              pluginabi.ErrorCodeTransientRateLimit,
+			Message:           "Juice credential is disabled, deleted, or rotated; retry with current credential",
+			HTTPStatus:        http.StatusTooManyRequests,
+			RetryAfterSeconds: 1,
+		})
+	}
 	cfg, fence, matched := a.tracker.BeginObservation(req.AuthID, fp, a.now())
 	if !cfg.Enabled {
 		return errorEnvelope(&pluginabi.Error{
@@ -1123,15 +1133,6 @@ func (a *application) handleExecutorExecute(raw []byte) []byte {
 				RetryAfterSeconds: 1,
 			})
 		}
-	}
-
-	if a.host != nil && a.inspectCommittedKey(req.AuthID, fp) != committedAuthActive {
-		return errorEnvelope(&pluginabi.Error{
-			Code:              pluginabi.ErrorCodeTransientRateLimit,
-			Message:           "Juice credential is disabled, deleted, or rotated; retry with current credential",
-			HTTPStatus:        http.StatusTooManyRequests,
-			RetryAfterSeconds: 1,
-		})
 	}
 
 	effectiveProxy := a.resolveProxyURL(cfg, proxyURL, "", false)
@@ -1184,6 +1185,13 @@ func (a *application) handleExecutorExecute(raw []byte) []byte {
 	}
 
 	createCheck := func() error {
+		if _, reason, operational := a.isOperational(); !operational {
+			return &juice.APIError{
+				HTTPStatus: http.StatusServiceUnavailable,
+				Code:       "PLUGIN_DISABLED",
+				Message:    reason,
+			}
+		}
 		if a.host != nil && a.inspectCommittedKey(req.AuthID, fp) != committedAuthActive {
 			return &juice.APIError{
 				HTTPStatus:        http.StatusTooManyRequests,
@@ -1333,6 +1341,14 @@ func (a *application) handleExecutorExecuteStream(raw []byte) []byte {
 	}
 	fp := juice.KeyFingerprint(apiKey)
 	prefix := juice.SanitizeKeyPrefix(apiKey)
+	if a.host != nil && a.inspectCommittedKey(req.AuthID, fp) != committedAuthActive {
+		return errorEnvelope(&pluginabi.Error{
+			Code:              pluginabi.ErrorCodeTransientRateLimit,
+			Message:           "Juice credential is disabled, deleted, or rotated; retry with current credential",
+			HTTPStatus:        http.StatusTooManyRequests,
+			RetryAfterSeconds: 1,
+		})
+	}
 	cfg, fence, matched := a.tracker.BeginObservation(req.AuthID, fp, a.now())
 	if !cfg.Enabled {
 		return errorEnvelope(&pluginabi.Error{
@@ -1358,15 +1374,6 @@ func (a *application) handleExecutorExecuteStream(raw []byte) []byte {
 				RetryAfterSeconds: 1,
 			})
 		}
-	}
-
-	if a.host != nil && a.inspectCommittedKey(req.AuthID, fp) != committedAuthActive {
-		return errorEnvelope(&pluginabi.Error{
-			Code:              pluginabi.ErrorCodeTransientRateLimit,
-			Message:           "Juice credential is disabled, deleted, or rotated; retry with current credential",
-			HTTPStatus:        http.StatusTooManyRequests,
-			RetryAfterSeconds: 1,
-		})
 	}
 
 	effectiveProxy := a.resolveProxyURL(cfg, proxyURL, "", false)
@@ -1426,6 +1433,13 @@ func (a *application) handleExecutorExecuteStream(raw []byte) []byte {
 		Wait:   "none",
 	}
 	createCheck := func() error {
+		if _, reason, operational := a.isOperational(); !operational {
+			return &juice.APIError{
+				HTTPStatus: http.StatusServiceUnavailable,
+				Code:       "PLUGIN_DISABLED",
+				Message:    reason,
+			}
+		}
 		if a.host != nil && a.inspectCommittedKey(req.AuthID, fp) != committedAuthActive {
 			return &juice.APIError{
 				HTTPStatus:        http.StatusTooManyRequests,
@@ -2185,28 +2199,33 @@ func (a *application) handleAddAccount(baseCtx context.Context, body []byte) []b
 			// safely read only regular files (never block on FIFOs) and return
 			// idempotent 200 OK if the key fingerprint matches.
 			if existingRaw, readErr := readRegularFileLimited(candidatePath, 1<<20); readErr == nil {
-				if existingKey, _, parseErr := juice.ExtractAPIKey(existingRaw); parseErr == nil && juice.KeyFingerprint(existingKey) == fp {
-					existingState, ok := a.tracker.Get(fileName, a.now())
-					if !ok {
-						existingState = juice.AccountState{
-							AuthID:                fileName,
-							Label:                 label,
-							KeyPrefix:             prefix,
-							Enabled:               snap.Enabled,
-							BalanceUSD:            snap.Credits.BalanceUSD,
-							AvailableUSD:          snap.Credits.AvailableUSD,
-							HeldUSD:               snap.Credits.HeldUSD,
-							InFlightDesigns:       snap.Credits.InFlightDesigns,
-							EstimatedPerDesignUSD: snap.Credits.EstimatedPerDesignUSD,
-							DesignsLeft:           snap.Credits.DesignsLeft,
-							BillingExempt:         snap.Credits.BillingExempt,
-							ActiveJobs:            snap.ActiveJobs,
+				if parsed, isJuiceFile, parseErr := juice.ParseStoredAuth(existingRaw); parseErr == nil && isJuiceFile && juice.KeyFingerprint(parsed.APIKey) == fp {
+					var existingState juice.AccountState
+					if !parsed.Disabled {
+						var ok bool
+						existingState, ok = a.tracker.Get(fileName, a.now())
+						if !ok {
+							existingState = juice.AccountState{
+								AuthID:                fileName,
+								Label:                 label,
+								KeyPrefix:             prefix,
+								Enabled:               snap.Enabled,
+								BalanceUSD:            snap.Credits.BalanceUSD,
+								AvailableUSD:          snap.Credits.AvailableUSD,
+								HeldUSD:               snap.Credits.HeldUSD,
+								InFlightDesigns:       snap.Credits.InFlightDesigns,
+								EstimatedPerDesignUSD: snap.Credits.EstimatedPerDesignUSD,
+								DesignsLeft:           snap.Credits.DesignsLeft,
+								BillingExempt:         snap.Credits.BillingExempt,
+								ActiveJobs:            snap.ActiveJobs,
+							}
 						}
 					}
 					return mgmtJSON(http.StatusOK, map[string]any{
 						"file":           fileName,
 						"path":           candidatePath,
 						"already_exists": true,
+						"disabled":       parsed.Disabled,
 						"account":        existingState,
 					})
 				}

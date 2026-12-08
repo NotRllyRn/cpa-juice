@@ -198,6 +198,15 @@ func MapErrorToPluginError(err error, cfg Config, afterCreate bool) *pluginabi.E
 			Retryable:         true,
 		}
 
+	case apiErr.Code == "CREDENTIAL_INACTIVE":
+		return &pluginabi.Error{
+			Code:              pluginabi.ErrorCodeTransientRateLimit,
+			Message:           apiErr.PublicMessage(),
+			HTTPStatus:        http.StatusTooManyRequests,
+			RetryAfterSeconds: 1,
+			Retryable:         true,
+		}
+
 	default:
 		status := apiErr.HTTPStatus
 		if status < 400 {

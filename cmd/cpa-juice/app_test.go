@@ -2356,6 +2356,47 @@ func TestRound17PlaygroundSlotMidPostDebitDupNullLegacyProxyAndRollbackResume(t 
 	if retryPosts.Load() != 1 || !errors.As(retryErr, &ambRetry) {
 		t.Fatalf("expected 1 POST + AmbiguousCreateError when disabled during retry backoff, got posts=%d err=%v", retryPosts.Load(), retryErr)
 	}
+
+	// Round 39 regressions:
+	// 1. Pre-POST CREDENTIAL_INACTIVE maps to retryable transient_rate_limit (allowing failover to another key).
+	peInact := juice.MapErrorToPluginError(&juice.APIError{HTTPStatus: http.StatusTooManyRequests, Code: "CREDENTIAL_INACTIVE", Message: "disabled"}, juice.DefaultConfig(), false)
+	if peInact.Code != pluginabi.ErrorCodeTransientRateLimit || !peInact.Retryable {
+		t.Fatalf("CREDENTIAL_INACTIVE did not map to retryable transient_rate_limit: %+v", peInact)
+	}
+	// 2. Rejected executor call on untracked disk-disabled credential must NOT add a phantom record to pool totals.
+	if sum := aDiskDis.tracker.Summary(time.Now()); sum.TotalAccounts != 0 {
+		t.Fatalf("rejected executor call left phantom account in pool totals: %+v", sum)
+	}
+	// 3. Disk-only duplicate (before CPA indexes file) with disabled:true must return disabled:true and empty account.
+	diskOnlyDir := t.TempDir()
+	diskOnlyFile := filepath.Join(diskOnlyDir, juice.AuthFileName("k_dis", "ms_live_disk_only_dis_1234"))
+	if err := os.WriteFile(diskOnlyFile, []byte(`{"type":"juice","api_key":"ms_live_disk_only_dis_1234","disabled":true}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	aDiskOnly := newApplication(func(method string, payload any, dst any) error {
+		if method == pluginabi.MethodHostAuthList {
+			return json.Unmarshal([]byte(`{"files":[]}`), dst)
+		}
+		return nil
+	})
+	defer aDiskOnly.stop()
+	_ = callApp(t, aDiskOnly, pluginabi.MethodPluginRegister, map[string]any{
+		"schema_version": pluginabi.SchemaVersion,
+		"config_yaml":    []byte("enabled: true\nbase_url: " + srvDis.URL + "\n"),
+	})
+	_ = callApp(t, aDiskOnly, pluginabi.MethodModelStatic, pluginapi.StaticModelRequest{
+		Host: pluginapi.HostConfigSummary{AuthDir: diskOnlyDir},
+	})
+	dupDiskOnly := callApp(t, aDiskOnly, pluginabi.MethodManagementHandle, pluginapi.ManagementRequest{
+		Method: http.MethodPost,
+		Path:   "/v0/management/cpa-juice/accounts",
+		Body:   []byte(`{"api_key":"ms_live_disk_only_dis_1234"}`),
+	})
+	var mrDiskOnly pluginapi.ManagementResponse
+	_ = json.Unmarshal(dupDiskOnly.Result, &mrDiskOnly)
+	if mrDiskOnly.StatusCode != http.StatusOK || !strings.Contains(string(mrDiskOnly.Body), `"disabled":true`) {
+		t.Fatalf("disk-only disabled duplicate did not report disabled:true: %d %s", mrDiskOnly.StatusCode, string(mrDiskOnly.Body))
+	}
 }
 
 func mustJSONString(s string) string {

@@ -980,6 +980,9 @@ func (c *Client) doRawBytes(ctx context.Context, method, path, apiKey, idempoten
 	if err != nil {
 		return nil, "", err
 	}
+	// Disable transparent net/http retries so every POST attempt passes through
+	// our explicit retry loop and pre-attempt credential/enabled eligibility check.
+	req.GetBody = nil
 	req.Header.Set("Authorization", "Bearer "+apiKey)
 	req.Header.Set("Accept", "application/json")
 	req.Header.Set("User-Agent", userAgent)
