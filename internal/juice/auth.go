@@ -153,7 +153,7 @@ func ParseStoredAuth(raw []byte) (StoredAuth, bool, error) {
 		return StoredAuth{}, true, err
 	}
 	rawProxy := strings.TrimSpace(auth.ProxyURL)
-	if rawProxy == "" {
+	if _, hasCanonicalProxy := envelope["proxy_url"]; !hasCanonicalProxy && rawProxy == "" {
 		rawProxy = strings.TrimSpace(auth.LegacyProxyURL)
 	}
 	proxyURL, err := ValidateProxyURL(rawProxy)

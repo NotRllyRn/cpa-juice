@@ -613,6 +613,9 @@ func (a *application) verifyRefreshDiskUnchanged(authID string, attrs map[string
 	if err != nil {
 		return "", fmt.Errorf("auth file on disk is unavailable or changed during refresh")
 	}
+	if _, matched, parseErr := juice.ParseStoredAuth(diskRaw); !matched || parseErr != nil {
+		return "", fmt.Errorf("auth file on disk is invalid during refresh")
+	}
 	diskHash := canonicalJSONHash(diskRaw)
 	parsedHash := ""
 	if attrs != nil {
@@ -1940,8 +1943,12 @@ func (a *application) refreshAllAccounts(baseCtx context.Context) (int, []string
 		}
 		rawJSON, err := a.readAuthJSON(t.entry)
 		if err != nil {
-			a.tracker.MarkUnknown(t.authID, preFence)
-			errs = append(errs, fmt.Sprintf("%s: host auth read failed", t.authID))
+			if os.IsNotExist(err) {
+				delete(known, t.authID)
+			} else {
+				a.tracker.MarkUnknown(t.authID, preFence)
+				errs = append(errs, fmt.Sprintf("%s: host auth read failed", t.authID))
+			}
 			continue
 		}
 		apiKey, proxyURL, err := juice.ExtractAPIKey(rawJSON)

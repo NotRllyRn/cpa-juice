@@ -665,27 +665,31 @@ func (t *Tracker) ReleaseReservation(authID, resID string, fence WriteFence, fin
 		if finishedAt.After(rec.watermark) {
 			rec.watermark = finishedAt
 		}
-		// Debit locally if the last snapshot was taken BEFORE create started, OR if
-		// it was taken BEFORE acceptance with zero active/in-flight jobs (proving
-		// Juice had not yet placed the hold when that snapshot ran). Never debit if
-		// LastCheckedAt >= acceptedAt (Juice may have already completed & charged it),
-		// and never overwrite non-available states (Held/Concurrency/Unauthorized/Disabled).
-		shouldDebit := rec.state.LastCheckedAt.IsZero() ||
-			rec.state.LastCheckedAt.Before(entry.startedAt) ||
-			(rec.state.LastCheckedAt.Before(entry.acceptedAt) && rec.state.ActiveJobs == 0 && rec.state.InFlightDesigns == 0)
-		if rec.state.State != StateUnknown && !rec.state.BillingExempt && shouldDebit {
-			cost := rec.state.EstimatedPerDesignUSD
-			if cost <= 0 {
-				cost = 0.60
-			}
-			if rec.state.DesignsLeft > 0 {
-				rec.state.DesignsLeft--
-			}
-			rec.state.AvailableUSD = roundCents(math.Max(0, rec.state.AvailableUSD-cost))
-			rec.state.BalanceUSD = roundCents(math.Max(0, rec.state.BalanceUSD-cost))
-			if rec.state.DesignsLeft <= 0 && rec.state.State == StateAvailable {
-				rec.state.State = StateExhausted
-				rec.state.CooldownUntil = finishedAt.Add(t.cfg.ExhaustedCooldown())
+		// Exact accounting across the 3 timing regimes relative to LastCheckedAt:
+		// 1. LastCheckedAt < entry.startedAt (or zero): snapshot predates create -> debit locally.
+		// 2. entry.startedAt <= LastCheckedAt < entry.acceptedAt: snapshot overlapped create
+		//    (ambiguous whether Juice had already held/charged this job) -> do not double-debit,
+		//    and if StateAvailable mark StateUnknown so post-release refreshAccountAsync
+		//    reconciles the authoritative balance before admitting parallel work.
+		// 3. LastCheckedAt >= entry.acceptedAt: snapshot postdates acceptance -> no local debit.
+		if rec.state.State != StateUnknown && !rec.state.BillingExempt {
+			if rec.state.LastCheckedAt.IsZero() || rec.state.LastCheckedAt.Before(entry.startedAt) {
+				cost := rec.state.EstimatedPerDesignUSD
+				if cost <= 0 {
+					cost = 0.60
+				}
+				if rec.state.DesignsLeft > 0 {
+					rec.state.DesignsLeft--
+				}
+				rec.state.AvailableUSD = roundCents(math.Max(0, rec.state.AvailableUSD-cost))
+				rec.state.BalanceUSD = roundCents(math.Max(0, rec.state.BalanceUSD-cost))
+				if rec.state.DesignsLeft <= 0 && rec.state.State == StateAvailable {
+					rec.state.State = StateExhausted
+					rec.state.CooldownUntil = finishedAt.Add(t.cfg.ExhaustedCooldown())
+				}
+			} else if rec.state.LastCheckedAt.Before(entry.acceptedAt) && rec.state.State == StateAvailable {
+				rec.state.State = StateUnknown
+				rec.state.LastCheckedAt = time.Time{}
 			}
 		}
 	}

@@ -1369,7 +1369,8 @@ func TestRound17PlaygroundSlotMidPostDebitDupNullLegacyProxyAndRollbackResume(t 
 		t.Fatal("external Playground job hid local reservation and admitted 3rd job")
 	}
 
-	// 2. Mid-POST refresh (before acceptance, ActiveJobs=0) MUST still debit on release so spent credit is not reopened.
+	// 2. Overlapping mid-POST refresh (startedAt <= LastCheckedAt < acceptedAt) must mark StateUnknown
+	// on release instead of reopening stale available state OR double-debiting a completed job.
 	_, f1, _ := tr.BeginObservation("one.json", "fp-1", now)
 	tr.RecordAccount("one.json", "one", "ms_live_1...", "fp-1", juice.AccountSnapshot{
 		Enabled: true, ActiveJobs: 0, Limits: juice.AccountLimits{MaxActiveJobs: &max2},
@@ -1385,17 +1386,21 @@ func TestRound17PlaygroundSlotMidPostDebitDupNullLegacyProxyAndRollbackResume(t 
 	}, fMid, now.Add(2*time.Second))
 	tr.MarkReservationAccepted("one.json", "r1", f1, now.Add(3*time.Second))
 	tr.ReleaseReservation("one.json", "r1", f1, now.Add(4*time.Second))
-	if st, _ := tr.Get("one.json", now.Add(4*time.Second)); st.DesignsLeft != 0 {
-		t.Fatalf("mid-POST refresh reopened spent credit on release: DesignsLeft=%d", st.DesignsLeft)
+	if st, _ := tr.Get("one.json", now.Add(4*time.Second)); st.State != juice.StateUnknown || st.DesignsLeft != 1 {
+		t.Fatalf("expected overlapping mid-POST release to mark StateUnknown without double-debit, got %+v", st)
 	}
 
-	// 3. Exact duplicate api_key with null second value must be rejected, and legacy proxy-url must be honored.
+	// 3. Exact duplicate api_key with null second value must be rejected, legacy proxy-url honored only when proxy_url absent.
 	if _, matched, err := juice.ParseStoredAuth([]byte(`{"type":"juice","api_key":"ms_live_real_key_1234567","api_key":null}`)); !matched || err == nil {
 		t.Fatalf("expected duplicate api_key+null to be rejected, got matched=%v err=%v", matched, err)
 	}
 	parsed, matched, err := juice.ParseStoredAuth([]byte(`{"type":"juice","api_key":"ms_live_real_key_1234567","proxy-url":"direct"}`))
 	if !matched || err != nil || parsed.ProxyURL != "direct" {
-		t.Fatalf("expected legacy proxy-url=direct to be honored, got matched=%v err=%v proxy=%q", matched, err, parsed.ProxyURL)
+		t.Fatalf("expected legacy proxy-url=direct to be honored when proxy_url absent, got matched=%v err=%v proxy=%q", matched, err, parsed.ProxyURL)
+	}
+	parsedCanon, matched, err := juice.ParseStoredAuth([]byte(`{"type":"juice","api_key":"ms_live_real_key_1234567","proxy_url":"","proxy-url":"http://127.0.0.1:8080"}`))
+	if !matched || err != nil || parsedCanon.ProxyURL != "" {
+		t.Fatalf("expected explicit empty proxy_url to win over legacy proxy-url, got matched=%v err=%v proxy=%q", matched, err, parsedCanon.ProxyURL)
 	}
 
 	// 4. Quiesce followed by reconfigure rollback with invalid YAML must clear stopping and keep plugin operational.
