@@ -48,13 +48,14 @@ type reservationEntry struct {
 }
 
 type accountRecord struct {
-	state               AccountState
-	keyFingerprint      string
-	credVersion         uint64
-	bornAtPruneSeq      uint64
-	watermark           time.Time // unified monotonic watermark across snapshots, errors, invalidations, and releases
-	serverCooldownUntil time.Time
-	reservations        map[string]*reservationEntry
+	state                    AccountState
+	keyFingerprint           string
+	credVersion              uint64
+	bornAtPruneSeq           uint64
+	watermark                time.Time // unified monotonic watermark across snapshots, errors, invalidations, and releases
+	serverCooldownUntil      time.Time
+	pendingRegistrationUntil time.Time // grace window after handleAddAccount before CPA watcher ingests file
+	reservations             map[string]*reservationEntry
 }
 
 type PoolSummary struct {
@@ -90,11 +91,12 @@ type PickResult struct {
 }
 
 type WriteFence struct {
-	Epoch       uint64
-	CredVersion uint64
-	PruneSeq    uint64
-	ListSeq     uint64
-	StartedAt   time.Time
+	Epoch             uint64
+	CredVersion       uint64
+	PruneSeq          uint64
+	ListSeq           uint64
+	ObservedTombstone bool
+	StartedAt         time.Time
 }
 
 type Tracker struct {
@@ -223,10 +225,11 @@ func (t *Tracker) BeginObservation(authID, fingerprint string, now time.Time) (C
 	if !exists {
 		if tombSeq, deleted := t.tombstones[authID]; deleted {
 			return t.cfg, WriteFence{
-				Epoch:       t.epoch,
-				CredVersion: 0,
-				PruneSeq:    tombSeq - 1,
-				StartedAt:   now,
+				Epoch:             t.epoch,
+				CredVersion:       0,
+				PruneSeq:          tombSeq - 1,
+				ObservedTombstone: true,
+				StartedAt:         now,
 			}, false
 		}
 		rec = t.getOrCreateLocked(authID)
@@ -300,11 +303,11 @@ func (t *Tracker) adoptKeyWithFence(authID, fingerprint string, preFence WriteFe
 	}
 	if t.isFencedByPruneLocked(authID, preFence) {
 		// Allow recreating a tombstoned authID ONLY when the caller verified it
-		// is committed in CPA AND this specific authID was not pruned again since
-		// BeginObservation (unrelated deletions of other accounts must not block it).
+		// is committed in CPA, the fence specifically observed that tombstone
+		// (not a live pre-prune credential), and this authID was not pruned again.
 		_, exists := t.accounts[authID]
 		tombSeq, deleted := t.tombstones[authID]
-		if !allowRecreateTombstone || exists || !deleted || preFence.PruneSeq != tombSeq-1 {
+		if !allowRecreateTombstone || !preFence.ObservedTombstone || exists || !deleted || preFence.PruneSeq != tombSeq-1 {
 			return t.cfg, WriteFence{}, false
 		}
 	}
@@ -686,11 +689,22 @@ func (t *Tracker) Get(authID string, now time.Time) (AccountState, bool) {
 	return t.effectiveStateLocked(rec, now), true
 }
 
+// MarkPendingRegistration sets a short grace window so background reconciliation
+// does not prune a freshly saved auth file before CPA's file watcher ingests it.
+func (t *Tracker) MarkPendingRegistration(authID string, until time.Time) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if rec, ok := t.accounts[authID]; ok {
+		rec.pendingRegistrationUntil = until
+	}
+}
+
 // Prune removes deleted accounts without bumping the global epoch (preserving
 // in-flight reservations on all surviving wallets), records prune tombstones so
-// delayed pre-prune writes cannot resurrect deleted credentials, and rejects
-// stale inventory listings when a newer listing or account save has occurred.
-func (t *Tracker) Prune(knownIDs map[string]struct{}, expectedInventoryVersion, expectedListSeq uint64) {
+// delayed pre-prune writes cannot resurrect deleted credentials, protects
+// freshly saved accounts awaiting CPA watcher registration, and rejects stale
+// inventory listings when a newer listing or account save has occurred.
+func (t *Tracker) Prune(knownIDs map[string]struct{}, expectedInventoryVersion, expectedListSeq uint64, now time.Time) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	if t.savesInFlight > 0 {
@@ -704,12 +718,17 @@ func (t *Tracker) Prune(knownIDs map[string]struct{}, expectedInventoryVersion, 
 	}
 	var deleted []string
 	for id, rec := range t.accounts {
-		if _, ok := knownIDs[id]; !ok {
-			if t.activeReservationsForVersionLocked(rec) > 0 {
-				continue
-			}
-			deleted = append(deleted, id)
+		if _, ok := knownIDs[id]; ok {
+			rec.pendingRegistrationUntil = time.Time{}
+			continue
 		}
+		if t.activeReservationsForVersionLocked(rec) > 0 {
+			continue
+		}
+		if !rec.pendingRegistrationUntil.IsZero() && now.Before(rec.pendingRegistrationUntil) {
+			continue
+		}
+		deleted = append(deleted, id)
 	}
 	if len(deleted) > 0 {
 		t.pruneSeq++

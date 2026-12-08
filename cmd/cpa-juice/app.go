@@ -5,11 +5,13 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/NotRllyRn/cpa-juice/internal/juice"
@@ -487,6 +489,52 @@ func (a *application) handleAuthParse(raw []byte) []byte {
 	})
 }
 
+// readRegularFileLimited safely reads up to maxBytes from a regular file using
+// O_NONBLOCK + fstat so FIFOs, sockets, symlinks, or device nodes can never hang.
+func readRegularFileLimited(path string, maxBytes int64) ([]byte, error) {
+	info, err := os.Lstat(path)
+	if err != nil {
+		return nil, err
+	}
+	if !info.Mode().IsRegular() {
+		return nil, fmt.Errorf("non-regular file: %s", path)
+	}
+	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NONBLOCK, 0)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	fi, err := f.Stat()
+	if err != nil {
+		return nil, err
+	}
+	if !fi.Mode().IsRegular() {
+		return nil, fmt.Errorf("non-regular file: %s", path)
+	}
+	data, err := io.ReadAll(io.LimitReader(f, maxBytes+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(data)) > maxBytes {
+		return nil, fmt.Errorf("file exceeds %d bytes", maxBytes)
+	}
+	return data, nil
+}
+
+// resolveAuthFilePath returns the on-disk path for an auth record if known.
+func (a *application) resolveAuthFilePath(authID string, attrs map[string]string) string {
+	if attrs != nil {
+		if p := strings.TrimSpace(attrs["path"]); p != "" {
+			return p
+		}
+	}
+	_, authDir := a.getCachedHostInfo()
+	if authDir != "" && authID != "" && !strings.ContainsAny(authID, `/\`) && authID != "." && authID != ".." {
+		return filepath.Join(authDir, authID)
+	}
+	return ""
+}
+
 func (a *application) handleAuthRefresh(raw []byte) []byte {
 	baseCtx, ok := a.beginWork()
 	if !ok {
@@ -572,14 +620,40 @@ func (a *application) handleAuthRefresh(raw []byte) []byte {
 			HTTPStatus: http.StatusConflict,
 		})
 	}
-	meta := map[string]any{
-		"key_prefix":    st.KeyPrefix,
-		"balance_usd":   st.BalanceUSD,
-		"available_usd": st.AvailableUSD,
-		"designs_left":  st.DesignsLeft,
-		"active_jobs":   st.ActiveJobs,
-		"enabled":       st.Enabled,
+	// Guard against on-disk key rotation or deletion before CPA's file watcher
+	// updates in-memory CredentialVersion: never return stale StorageJSON over a newer file.
+	if authPath := a.resolveAuthFilePath(req.AuthID, req.Attributes); authPath != "" {
+		diskRaw, err := readRegularFileLimited(authPath, 1<<20)
+		if err != nil {
+			if os.IsNotExist(err) {
+				return errorEnvelope(&pluginabi.Error{
+					Code:       pluginabi.ErrorCodeRequestScoped,
+					Message:    "auth file was deleted on disk during refresh",
+					HTTPStatus: http.StatusConflict,
+				})
+			}
+		} else if diskKey, _, parseErr := juice.ExtractAPIKey(diskRaw); parseErr == nil {
+			if juice.KeyFingerprint(diskKey) != fp {
+				return errorEnvelope(&pluginabi.Error{
+					Code:       pluginabi.ErrorCodeRequestScoped,
+					Message:    "auth file was rotated on disk during refresh",
+					HTTPStatus: http.StatusConflict,
+				})
+			}
+		}
 	}
+	// Clone req.Metadata first so CPA runtime fields (e.g. request_retry, prefix,
+	// excluded_models) are preserved across CPA's three-way metadata merge.
+	meta := make(map[string]any, len(req.Metadata)+6)
+	for k, v := range req.Metadata {
+		meta[k] = v
+	}
+	meta["key_prefix"] = st.KeyPrefix
+	meta["balance_usd"] = st.BalanceUSD
+	meta["available_usd"] = st.AvailableUSD
+	meta["designs_left"] = st.DesignsLeft
+	meta["active_jobs"] = st.ActiveJobs
+	meta["enabled"] = st.Enabled
 	attrs := make(map[string]string, len(req.Attributes)+3)
 	for k, v := range req.Attributes {
 		attrs[k] = v
@@ -1269,7 +1343,14 @@ func (a *application) handleQuotaFetch(raw []byte) []byte {
 		return errorEnvelope(juice.MapErrorToPluginError(err, cfg, false))
 	}
 
-	st, _ := a.tracker.RecordAccount(req.AuthID, "", prefix, fp, snap, fence, a.now())
+	st, accepted := a.tracker.RecordAccount(req.AuthID, "", prefix, fp, snap, fence, a.now())
+	if !accepted && !a.tracker.IsCurrentKey(req.AuthID, fp, fence.Epoch) {
+		return errorEnvelope(&pluginabi.Error{
+			Code:       pluginabi.ErrorCodeRequestScoped,
+			Message:    "quota fetch superseded by configuration or credential change; retry",
+			HTTPStatus: http.StatusConflict,
+		})
+	}
 	return okEnvelope(buildQuotaResponse(st))
 }
 
@@ -1457,9 +1538,10 @@ func (a *application) handleAddAccount(baseCtx context.Context, body []byte) []b
 	}
 
 	_, authDir := a.getCachedHostInfo()
+	var liveAuthDir string
 	for _, f := range listResp.Files {
-		if authDir == "" && strings.TrimSpace(f.Path) != "" {
-			authDir = filepath.Dir(f.Path)
+		if liveAuthDir == "" && strings.TrimSpace(f.Path) != "" {
+			liveAuthDir = filepath.Dir(f.Path)
 		}
 		isJuice := strings.EqualFold(f.Provider, juice.ProviderID) || strings.EqualFold(f.Type, juice.ProviderID)
 		if isJuice {
@@ -1499,6 +1581,9 @@ func (a *application) handleAddAccount(baseCtx context.Context, body []byte) []b
 		}
 	}
 
+	if liveAuthDir != "" {
+		authDir = liveAuthDir
+	}
 	if authDir == "" {
 		return mgmtJSON(http.StatusServiceUnavailable, map[string]string{
 			"error": "CPA auth directory is not yet known; retry after startup",
@@ -1559,6 +1644,22 @@ func (a *application) handleAddAccount(baseCtx context.Context, body []byte) []b
 	if chmodErr != nil || writeErr != nil || syncErr != nil || closeErr != nil {
 		return mgmtJSON(http.StatusInternalServerError, map[string]string{"error": "failed to write temporary auth file"})
 	}
+	// Re-check live CPA inventory directory right before publish so an auth-dir
+	// reload that hasn't reached model.static yet cannot strand the new file.
+	var prePublishList struct {
+		Files []pluginapi.HostAuthFileEntry `json:"files"`
+	}
+	if err := a.host(pluginabi.MethodHostAuthList, struct{}{}, &prePublishList); err == nil {
+		for _, f := range prePublishList.Files {
+			if p := strings.TrimSpace(f.Path); p != "" {
+				if filepath.Clean(filepath.Dir(p)) != filepath.Clean(authDir) {
+					return mgmtJSON(http.StatusConflict, map[string]string{"error": "CPA auth directory changed while saving account; retry"})
+				}
+				break
+			}
+		}
+	}
+
 	// Hold a.mu.RLock across the final config/enabled/epoch/authDir checks,
 	// atomic publish, and tracker adoption so plugin.reconfigure / auth-dir
 	// changes or newer replacements cannot interleave with publication.
@@ -1567,7 +1668,7 @@ func (a *application) handleAddAccount(baseCtx context.Context, body []byte) []b
 		a.mu.RUnlock()
 		return mgmtJSON(http.StatusConflict, map[string]string{"error": "plugin configuration changed while saving account; retry"})
 	}
-	if a.cachedAuthDir != "" && filepath.Clean(a.cachedAuthDir) != filepath.Clean(authDir) {
+	if liveAuthDir == "" && a.cachedAuthDir != "" && filepath.Clean(a.cachedAuthDir) != filepath.Clean(authDir) {
 		a.mu.RUnlock()
 		return mgmtJSON(http.StatusConflict, map[string]string{"error": "CPA auth directory changed while saving account; retry"})
 	}
@@ -1586,6 +1687,7 @@ func (a *application) handleAddAccount(baseCtx context.Context, body []byte) []b
 		if _, authFence, adopted := a.tracker.AdoptVerifiedKey(fileName, fp, preFence, a.now()); adopted {
 			authFence.Epoch = origEpoch
 			st, _ = a.tracker.RecordAccount(fileName, label, prefix, fp, snap, authFence, a.now())
+			a.tracker.MarkPendingRegistration(fileName, a.now().Add(15*time.Second))
 		} else {
 			st, _ = a.tracker.Get(fileName, a.now())
 		}
@@ -1594,11 +1696,27 @@ func (a *application) handleAddAccount(baseCtx context.Context, body []byte) []b
 	if publishErr != nil {
 		if !input.Replace && os.IsExist(publishErr) {
 			// Immediate retry before CPA's file watcher registers the file:
-			// if the existing file on disk holds the exact same API key, return
-			// idempotent 200 OK instead of 409 Conflict.
-			if existingRaw, readErr := os.ReadFile(candidatePath); readErr == nil {
+			// safely read only regular files (never block on FIFOs) and return
+			// idempotent 200 OK if the key fingerprint matches.
+			if existingRaw, readErr := readRegularFileLimited(candidatePath, 1<<20); readErr == nil {
 				if existingKey, _, parseErr := juice.ExtractAPIKey(existingRaw); parseErr == nil && juice.KeyFingerprint(existingKey) == fp {
-					existingState, _ := a.tracker.Get(fileName, a.now())
+					existingState, ok := a.tracker.Get(fileName, a.now())
+					if !ok {
+						existingState = juice.AccountState{
+							AuthID:                fileName,
+							Label:                 label,
+							KeyPrefix:             prefix,
+							Enabled:               snap.Enabled,
+							BalanceUSD:            snap.Credits.BalanceUSD,
+							AvailableUSD:          snap.Credits.AvailableUSD,
+							HeldUSD:               snap.Credits.HeldUSD,
+							InFlightDesigns:       snap.Credits.InFlightDesigns,
+							EstimatedPerDesignUSD: snap.Credits.EstimatedPerDesignUSD,
+							DesignsLeft:           snap.Credits.DesignsLeft,
+							BillingExempt:         snap.Credits.BillingExempt,
+							ActiveJobs:            snap.ActiveJobs,
+						}
+					}
 					return mgmtJSON(http.StatusOK, map[string]any{
 						"file":           fileName,
 						"path":           candidatePath,
@@ -1707,7 +1825,7 @@ func (a *application) refreshAllAccounts(baseCtx context.Context) (int, []string
 		refreshed++
 	}
 	if completedInventory && !savesActive && baseCtx.Err() == nil {
-		a.tracker.Prune(known, invVersion, listSeq)
+		a.tracker.Prune(known, invVersion, listSeq, a.now())
 	}
 	return refreshed, errs
 }

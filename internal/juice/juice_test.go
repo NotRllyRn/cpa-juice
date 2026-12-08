@@ -149,12 +149,12 @@ func TestTrackerWatermarkRotationReservationAndBalanceRouting(t *testing.T) {
 	inv1, seq1, _ := tr.BeginInventorySnapshot()
 	inv2, seq2, _ := tr.BeginInventorySnapshot()
 	// Stale seq1 must be ignored.
-	tr.Prune(map[string]struct{}{"mid": {}}, inv1, seq1)
+	tr.Prune(map[string]struct{}{"mid": {}}, inv1, seq1, now.Add(5*time.Second))
 	if _, ok := tr.Get("low", now.Add(5*time.Second)); !ok {
 		t.Fatal("stale listSeq pruned low account")
 	}
 	// Current seq2 prunes "low" without invalidating "mid"'s reservation.
-	tr.Prune(map[string]struct{}{"mid": {}}, inv2, seq2)
+	tr.Prune(map[string]struct{}{"mid": {}}, inv2, seq2, now.Add(5*time.Second))
 	if _, ok := tr.Get("low", now.Add(5*time.Second)); ok {
 		t.Fatal("expected low to be pruned")
 	}
@@ -176,7 +176,7 @@ func TestTrackerWatermarkRotationReservationAndBalanceRouting(t *testing.T) {
 	// nor overwrite a later recreated credential with the same AuthID.
 	_, fDoomed, _ := tr.BeginObservation("doomed", "fp-doomed", now.Add(5*time.Second))
 	inv3, seq3, _ := tr.BeginInventorySnapshot()
-	tr.Prune(map[string]struct{}{"mid": {}}, inv3, seq3)
+	tr.Prune(map[string]struct{}{"mid": {}}, inv3, seq3, now.Add(6*time.Second))
 	if _, accepted := tr.RecordAccount("doomed", "doomed", "ms_live_d...", "fp-doomed", AccountSnapshot{
 		Enabled: true, ActiveJobs: 0, Limits: AccountLimits{MaxActiveJobs: &maxJobs},
 		Credits: AccountCredits{AvailableUSD: 3.0, BalanceUSD: 3.0, EstimatedPerDesignUSD: 0.6, DesignsLeft: 5},

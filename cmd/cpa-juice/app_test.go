@@ -11,6 +11,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -505,7 +506,7 @@ func TestRound7RotationFenceReplacementAndStaleRefreshNoResurrect(t *testing.T) 
 	inv1, seq1, _ := a.tracker.BeginInventorySnapshot()
 	inv2, seq2, _ := a.tracker.BeginInventorySnapshot()
 	_ = inv1
-	a.tracker.Prune(map[string]struct{}{"slot.json": {}}, inv2, seq2)
+	a.tracker.Prune(map[string]struct{}{"slot.json": {}}, inv2, seq2, time.Now())
 	if _, ok := a.tracker.BeginRefreshObservation("deleted-B.json", seq1, time.Now()); ok {
 		t.Fatal("expected stale refresh listSeq to be rejected by BeginRefreshObservation")
 	}
@@ -628,7 +629,7 @@ func TestRound9MalformedParseDeletedRPCAndConcurrentQuotaRefresh(t *testing.T) {
 		Credits: juice.AccountCredits{AvailableUSD: 3, BalanceUSD: 3, EstimatedPerDesignUSD: 0.6, DesignsLeft: 5},
 	}, fDel, time.Now())
 	inv, seq, _ := aDel.tracker.BeginInventorySnapshot()
-	aDel.tracker.Prune(map[string]struct{}{}, inv, seq)
+	aDel.tracker.Prune(map[string]struct{}{}, inv, seq, time.Now())
 	// Now deliver delayed auth.refresh for deleted.json.
 	delRef := callApp(t, aDel, pluginabi.MethodAuthRefresh, pluginapi.AuthRefreshRequest{
 		AuthID:       "deleted.json",
@@ -704,7 +705,7 @@ func TestRound10PruneReservationTombstoneRetryLabelAndEpochRefresh(t *testing.T)
 		t.Fatal("expected TryReserve to succeed")
 	}
 	// Old inventory listing does not include brand-new.json -> Prune must NOT delete it!
-	tr.Prune(map[string]struct{}{}, inv, seq)
+	tr.Prune(map[string]struct{}{}, inv, seq, now)
 	if st, ok := tr.Get("brand-new.json", now); !ok || st.LocalReservations != 1 {
 		t.Fatalf("Prune erased newly created account with live reservation: ok=%v st=%+v", ok, st)
 	}
@@ -715,9 +716,9 @@ func TestRound10PruneReservationTombstoneRetryLabelAndEpochRefresh(t *testing.T)
 	_ = fA
 	_ = fB
 	inv1, seq1, _ := tr.BeginInventorySnapshot()
-	tr.Prune(map[string]struct{}{"brand-new.json": {}, "B.json": {}}, inv1, seq1) // deletes A (tombSeq=1)
+	tr.Prune(map[string]struct{}{"brand-new.json": {}, "B.json": {}}, inv1, seq1, now) // deletes A (tombSeq=1)
 	inv2, seq2, _ := tr.BeginInventorySnapshot()
-	tr.Prune(map[string]struct{}{"brand-new.json": {}}, inv2, seq2) // deletes B (tombSeq=2, global pruneSeq=2)
+	tr.Prune(map[string]struct{}{"brand-new.json": {}}, inv2, seq2, now) // deletes B (tombSeq=2, global pruneSeq=2)
 	// Re-add A: BeginObservation sees A's tombSeq=1 -> PruneSeq=0; AdoptVerifiedKey must succeed despite B advancing global pruneSeq to 2!
 	_, preA, matchedA := tr.BeginObservation("A.json", "fp-A", now.Add(time.Second))
 	if matchedA {
@@ -793,5 +794,90 @@ func TestRound10PruneReservationTombstoneRetryLabelAndEpochRefresh(t *testing.T)
 	// IsCurrentKey must reject stale epoch.
 	if a.tracker.IsCurrentKey("juice-k_lbl.json", juice.KeyFingerprint("ms_live_label_key_1234567"), a.tracker.Epoch()-1) {
 		t.Fatal("IsCurrentKey matched stale epoch")
+	}
+}
+
+func TestRound11TombstoneFlagDiskRotationMetadataFIFOAndPendingPrune(t *testing.T) {
+	// 1. Live pre-prune fence (ObservedTombstone=false) must NOT resurrect a later-pruned credential.
+	tr := juice.NewTracker(juice.DefaultConfig())
+	now := time.Now()
+	_, _, _ = tr.BeginObservation("live.json", "fp-old", now)
+	_, preLive, matched := tr.BeginObservation("live.json", "fp-new", now.Add(time.Second))
+	if matched || preLive.ObservedTombstone {
+		t.Fatalf("expected live mismatch with ObservedTombstone=false, got matched=%v fence=%+v", matched, preLive)
+	}
+	inv, seq, _ := tr.BeginInventorySnapshot()
+	tr.Prune(map[string]struct{}{}, inv, seq, now.Add(2*time.Second))
+	if _, _, adopted := tr.AdoptVerifiedKey("live.json", "fp-new", preLive, now.Add(3*time.Second)); adopted {
+		t.Fatal("live pre-prune fence resurrected pruned credential")
+	}
+
+	// 2. Pending registration grace window protects freshly saved account from immediate Prune.
+	_, fFresh, _ := tr.BeginObservation("fresh.json", "fp-fresh", now.Add(4*time.Second))
+	maxJobs := 12
+	tr.RecordAccount("fresh.json", "fresh", "ms_live_fr...", "fp-fresh", juice.AccountSnapshot{
+		Enabled: true, Limits: juice.AccountLimits{MaxActiveJobs: &maxJobs},
+		Credits: juice.AccountCredits{AvailableUSD: 3, BalanceUSD: 3, EstimatedPerDesignUSD: 0.6, DesignsLeft: 5},
+	}, fFresh, now.Add(4*time.Second))
+	tr.MarkPendingRegistration("fresh.json", now.Add(19*time.Second))
+	invP, seqP, _ := tr.BeginInventorySnapshot()
+	tr.Prune(map[string]struct{}{}, invP, seqP, now.Add(5*time.Second))
+	if _, ok := tr.Get("fresh.json", now.Add(5*time.Second)); !ok {
+		t.Fatal("Prune deleted freshly added account during pending-registration grace window")
+	}
+
+	// 3. auth.refresh preserves CPA runtime metadata (request_retry) AND rejects on-disk key rotation.
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"jsonrpc":"2.0","id":1,"result":{"structuredContent":{"auth":{"type":"api_key","id":"k1","name":"k","prefix":"ms_live_ref"},"enabled":true,"active_jobs":0,"limits":{"max_active_jobs":12},"credits":{"available_usd":3,"balance_usd":3,"held_usd":0,"in_flight_designs":0,"estimated_per_design_usd":0.6,"designs_left":5,"billing_exempt":false}}}}`))
+	}))
+	defer srv.Close()
+
+	dir := t.TempDir()
+	authPath := filepath.Join(dir, "ref.json")
+	if err := os.WriteFile(authPath, []byte(`{"type":"juice","api_key":"ms_live_ref_key_A_123456"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	a := newApplication(func(method string, payload any, dst any) error { return nil })
+	defer a.stop()
+	_ = callApp(t, a, pluginabi.MethodPluginRegister, map[string]any{
+		"schema_version": pluginabi.SchemaVersion,
+		"config_yaml":    []byte("enabled: true\nbase_url: " + srv.URL + "\n"),
+	})
+	refOK := callApp(t, a, pluginabi.MethodAuthRefresh, pluginapi.AuthRefreshRequest{
+		AuthID:       "ref.json",
+		AuthProvider: "juice",
+		StorageJSON:  []byte(`{"type":"juice","api_key":"ms_live_ref_key_A_123456"}`),
+		Attributes:   map[string]string{"path": authPath},
+		Metadata:     map[string]any{"request_retry": 4, "prefix": "my-pfx"},
+	})
+	var refResp pluginapi.AuthRefreshResponse
+	if !refOK.OK || json.Unmarshal(refOK.Result, &refResp) != nil {
+		t.Fatalf("auth.refresh failed: %+v", refOK.Error)
+	}
+	if refResp.Auth.Metadata["request_retry"] != float64(4) || refResp.Auth.Metadata["prefix"] != "my-pfx" {
+		t.Fatalf("auth.refresh dropped CPA runtime metadata: %+v", refResp.Auth.Metadata)
+	}
+	// Now rotate file on disk to key B and ensure auth.refresh for key A returns 409!
+	if err := os.WriteFile(authPath, []byte(`{"type":"juice","api_key":"ms_live_ref_key_B_999999"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	refStale := callApp(t, a, pluginabi.MethodAuthRefresh, pluginapi.AuthRefreshRequest{
+		AuthID:       "ref.json",
+		AuthProvider: "juice",
+		StorageJSON:  []byte(`{"type":"juice","api_key":"ms_live_ref_key_A_123456"}`),
+		Attributes:   map[string]string{"path": authPath},
+	})
+	if refStale.OK || refStale.Error == nil || refStale.Error.HTTPStatus != http.StatusConflict {
+		t.Fatalf("expected 409 when auth file on disk was rotated, got ok=%v err=%+v", refStale.OK, refStale.Error)
+	}
+
+	// 4. readRegularFileLimited must reject a FIFO without blocking.
+	fifoPath := filepath.Join(dir, "pipe.json")
+	if err := syscall.Mkfifo(fifoPath, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := readRegularFileLimited(fifoPath, 1<<20); err == nil {
+		t.Fatal("expected readRegularFileLimited to reject FIFO")
 	}
 }
