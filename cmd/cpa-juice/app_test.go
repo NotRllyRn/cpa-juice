@@ -846,7 +846,12 @@ func TestRound11TombstoneFlagDiskRotationMetadataFIFOAndPendingPrune(t *testing.
 	if err := os.WriteFile(authPath, []byte(`{"type":"juice","api_key":"ms_live_ref_key_A_123456"}`), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	a := newApplication(func(method string, payload any, dst any) error { return nil })
+	a := newApplication(func(method string, payload any, dst any) error {
+		if method == pluginabi.MethodHostAuthList {
+			return json.Unmarshal([]byte(`{"files":[{"id":"ref.json","name":"ref.json","provider":"juice","type":"juice","path":`+mustJSONString(authPath)+`,"disabled":false}]}`), dst)
+		}
+		return nil
+	})
 	defer a.stop()
 	_ = callApp(t, a, pluginabi.MethodPluginRegister, map[string]any{
 		"schema_version": pluginabi.SchemaVersion,
@@ -959,7 +964,12 @@ func TestRound13FreshRefreshRelativeAuthDirSymlinkReadAndNoMutateOn409(t *testin
 	if err := os.WriteFile(freshPath, minimalJSON, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	a := newApplication(func(method string, payload any, dst any) error { return nil })
+	a := newApplication(func(method string, payload any, dst any) error {
+		if method == pluginabi.MethodHostAuthList {
+			return json.Unmarshal([]byte(`{"files":[{"id":"fresh.json","name":"fresh.json","provider":"juice","type":"juice","path":`+mustJSONString(freshPath)+`,"disabled":false}]}`), dst)
+		}
+		return nil
+	})
 	defer a.stop()
 	_ = callApp(t, a, pluginabi.MethodPluginRegister, map[string]any{
 		"schema_version": pluginabi.SchemaVersion,
@@ -1220,7 +1230,12 @@ func TestRound15AliasStripPendingSlotMidDeleteHoldPreserveAndNestedName(t *testi
 	if err := os.WriteFile(midPath, midJSON, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	aMid := newApplication(func(method string, payload any, dst any) error { return nil })
+	aMid := newApplication(func(method string, payload any, dst any) error {
+		if method == pluginabi.MethodHostAuthList {
+			return json.Unmarshal([]byte(`{"files":[{"id":"mid.json","name":"mid.json","provider":"juice","type":"juice","path":`+mustJSONString(midPath)+`,"disabled":false}]}`), dst)
+		}
+		return nil
+	})
 	defer aMid.stop()
 	_ = callApp(t, aMid, pluginabi.MethodPluginRegister, map[string]any{
 		"schema_version": pluginabi.SchemaVersion,
@@ -2058,7 +2073,7 @@ func TestRound17PlaygroundSlotMidPostDebitDupNullLegacyProxyAndRollbackResume(t 
 		t.Fatal("expected re-enabled RecordAccount to succeed")
 	}
 	// Delayed pre-prune 429 arrives after re-enable: must be fenced by bornAtPruneSeq!
-	trR34.RecordAPIError("r34.json", "fp-34", &juice.APIError{HTTPStatus: 429, WireCode: "RATE_LIMITED", RetryAfterSeconds: 60}, f34Pre, t34.Add(4*time.Second))
+	trR34.RecordAPIError("r34.json", "fp-34", &juice.APIError{HTTPStatus: 429, WireCode: "TOO_MANY_REQUESTS", RetryAfterSeconds: 60}, f34Pre, t34.Add(4*time.Second))
 	if st, ok := trR34.Get("r34.json", t34.Add(4*time.Second)); !ok || st.State != juice.StateAvailable {
 		t.Fatalf("delayed pre-prune 429 put re-enabled wallet on cooldown: ok=%v st=%+v", ok, st)
 	}
@@ -2102,4 +2117,52 @@ func TestRound17PlaygroundSlotMidPostDebitDupNullLegacyProxyAndRollbackResume(t 
 	if qDG.OK {
 		t.Fatal("quota.fetch returned deleted credential's balance during stale registration grace")
 	}
+
+	// Round 35 regressions:
+	// 1. PickCandidate must skip prunedPending wallets so scheduler never picks what TryReserve rejects.
+	trPick35 := juice.NewTracker(juice.DefaultConfig())
+	t35 := time.Now()
+	_, fLow35, _ := trPick35.BeginObservation("low35.json", "fp-low35", t35)
+	trPick35.RecordAccount("low35.json", "low", "ms_live_l", "fp-low35", juice.AccountSnapshot{
+		Enabled: true,
+		Credits: juice.AccountCredits{AvailableUSD: 1.2, BalanceUSD: 1.2, EstimatedPerDesignUSD: 0.6, DesignsLeft: 2},
+	}, fLow35, t35)
+	_, fHigh35, _ := trPick35.BeginObservation("high35.json", "fp-high35", t35)
+	trPick35.RecordAccount("high35.json", "high", "ms_live_h", "fp-high35", juice.AccountSnapshot{
+		Enabled: true,
+		Credits: juice.AccountCredits{AvailableUSD: 3.0, BalanceUSD: 3.0, EstimatedPerDesignUSD: 0.6, DesignsLeft: 5},
+	}, fHigh35, t35)
+	if !trPick35.TryReserve("low35.json", "job-low", fLow35, t35.Add(time.Second)) {
+		t.Fatal("expected TryReserve on low35")
+	}
+	ep35, ls35, _ := trPick35.BeginInventorySnapshot()
+	trPick35.Prune(map[string]struct{}{"high35.json": {}}, ep35, ls35, t35.Add(2*time.Second))
+	pick35 := trPick35.PickCandidate([]juice.Candidate{{AuthID: "low35.json"}, {AuthID: "high35.json"}}, false, t35.Add(3*time.Second))
+	if !pick35.Handled || pick35.AuthID != "high35.json" {
+		t.Fatalf("PickCandidate selected prunedPending wallet instead of high35.json: %+v", pick35)
+	}
+
+	// 2. Disabled wallet within 15s registration grace must be pruned immediately by refreshAllAccounts.
+	aDisGrace := newApplication(func(method string, payload any, dst any) error {
+		if method == pluginabi.MethodHostAuthList {
+			return json.Unmarshal([]byte(`{"files":[{"id":"dis-grace.json","name":"dis-grace.json","provider":"juice","type":"juice","disabled":true}]}`), dst)
+		}
+		return nil
+	})
+	defer aDisGrace.stop()
+	_, fDG35, _ := aDisGrace.tracker.BeginObservation("dis-grace.json", "fp-dg35", time.Now())
+	aDisGrace.tracker.RecordAccount("dis-grace.json", "dg", "ms_live_dg", "fp-dg35", juice.AccountSnapshot{
+		Enabled: true,
+		Credits: juice.AccountCredits{AvailableUSD: 3, BalanceUSD: 3, EstimatedPerDesignUSD: 0.6, DesignsLeft: 5},
+	}, fDG35, time.Now())
+	aDisGrace.tracker.MarkPendingRegistration("dis-grace.json", time.Now().Add(15*time.Second))
+	_, _ = aDisGrace.refreshAllAccounts(context.Background())
+	if sum := aDisGrace.tracker.Summary(time.Now()); sum.TotalAccounts != 0 {
+		t.Fatalf("registration grace kept disabled wallet in pool totals: %+v", sum)
+	}
+}
+
+func mustJSONString(s string) string {
+	b, _ := json.Marshal(s)
+	return string(b)
 }

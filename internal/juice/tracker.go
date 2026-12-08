@@ -861,6 +861,16 @@ func (t *Tracker) IsPendingRegistration(authID string, now time.Time) bool {
 	return !rec.pendingRegistrationUntil.IsZero() && now.Before(rec.pendingRegistrationUntil)
 }
 
+// ClearPendingRegistration clears the post-add registration grace once CPA has
+// ingested the credential (e.g. and explicitly marked it disabled).
+func (t *Tracker) ClearPendingRegistration(authID string) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if rec, ok := t.accounts[authID]; ok {
+		rec.pendingRegistrationUntil = time.Time{}
+	}
+}
+
 func (t *Tracker) MarkUnknown(authID string, fence WriteFence) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
@@ -1045,7 +1055,7 @@ func (t *Tracker) PickCandidate(candidates []Candidate, mixedProviders bool, now
 
 	for _, cand := range candidates {
 		rec, ok := t.accounts[cand.AuthID]
-		if ok && (rec.state.State == StateUnauthorized || rec.state.State == StateDisabled) {
+		if ok && (rec.prunedPending || rec.state.State == StateUnauthorized || rec.state.State == StateDisabled) {
 			unavailableIDs = append(unavailableIDs, cand.AuthID)
 			continue
 		}

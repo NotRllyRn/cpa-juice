@@ -741,11 +741,22 @@ func (a *application) handleAuthRefresh(raw []byte) []byte {
 	// never leaves an untracked deleted account inserted in the pool.
 	cfg, fence, matched := a.tracker.PeekObservation(req.AuthID, fp, a.now())
 	needsAdopt := false
-	if !matched {
+	wasPending := false
+	if a.host != nil {
 		preStatus := a.inspectCommittedKey(req.AuthID, fp)
-		if preStatus == committedAuthActive {
-			needsAdopt = true
-		} else if preStatus != committedAuthDisabled {
+		if !matched {
+			if preStatus == committedAuthActive {
+				needsAdopt = true
+			} else if preStatus != committedAuthDisabled {
+				return errorEnvelope(&pluginabi.Error{
+					Code:       pluginabi.ErrorCodeRequestScoped,
+					Message:    "auth refresh superseded by newer or deleted credential",
+					HTTPStatus: http.StatusConflict,
+				})
+			}
+		} else if preStatus == committedAuthNotFound && a.tracker.IsPendingRegistration(req.AuthID, a.now()) {
+			wasPending = true
+		} else if preStatus != committedAuthActive && preStatus != committedAuthDisabled {
 			return errorEnvelope(&pluginabi.Error{
 				Code:       pluginabi.ErrorCodeRequestScoped,
 				Message:    "auth refresh superseded by newer or deleted credential",
@@ -777,15 +788,19 @@ func (a *application) handleAuthRefresh(raw []byte) []byte {
 			HTTPStatus: http.StatusConflict,
 		})
 	}
-	postStatus := a.inspectCommittedKey(req.AuthID, fp)
-	if postStatus == committedAuthDisabledMismatch || postStatus == committedAuthKeyMismatch {
-		return errorEnvelope(&pluginabi.Error{
-			Code:       pluginabi.ErrorCodeRequestScoped,
-			Message:    "auth refresh superseded by newer or deleted credential",
-			HTTPStatus: http.StatusConflict,
-		})
+	trackInPool := true
+	if a.host != nil {
+		postStatus := a.inspectCommittedKey(req.AuthID, fp)
+		if postStatus == committedAuthDisabled {
+			trackInPool = false
+		} else if postStatus != committedAuthActive && !(wasPending && postStatus == committedAuthNotFound && a.tracker.IsPendingRegistration(req.AuthID, a.now())) {
+			return errorEnvelope(&pluginabi.Error{
+				Code:       pluginabi.ErrorCodeRequestScoped,
+				Message:    "auth refresh superseded by newer or deleted credential",
+				HTTPStatus: http.StatusConflict,
+			})
+		}
 	}
-	trackInPool := postStatus != committedAuthDisabled
 	if trackInPool && needsAdopt {
 		obsStartedAt := fence.StartedAt
 		adoptedCfg, adoptedFence, adopted := a.tracker.AdoptVerifiedKey(req.AuthID, fp, fence, a.now())
@@ -2171,12 +2186,17 @@ func (a *application) refreshAllAccounts(baseCtx context.Context) (int, []string
 		if !strings.EqualFold(f.Provider, juice.ProviderID) && !strings.EqualFold(f.Type, juice.ProviderID) {
 			continue
 		}
-		if f.Disabled {
-			continue
-		}
 		authID := f.ID
 		if authID == "" {
 			authID = f.Name
+		}
+		if f.Disabled {
+			// CPA has registered this credential and explicitly disabled it:
+			// clear any post-add registration grace so Prune drops it immediately.
+			if authID != "" {
+				a.tracker.ClearPendingRegistration(authID)
+			}
+			continue
 		}
 		known[authID] = struct{}{}
 		targets = append(targets, target{entry: f, authID: authID})
@@ -2209,7 +2229,8 @@ func (a *application) refreshAllAccounts(baseCtx context.Context) (int, []string
 		}
 		apiKey, proxyURL, err := juice.ExtractAPIKey(rawJSON)
 		if err != nil {
-			a.tracker.MarkUnknown(t.authID, preFence)
+			// Preserve cached quota/state on parse failure (e.g. transient
+			// truncation during in-place rewrite) so exhausted wallets aren't probed.
 			errs = append(errs, fmt.Sprintf("%s: %v", t.authID, err))
 			continue
 		}
