@@ -185,6 +185,11 @@ func (a *application) configure(raw []byte, reconfigure bool) {
 	a.configErr = ""
 	a.hasValidConfig = true
 	a.stopping = false
+	if reconfigure {
+		// Invalidate cached auth-dir across hot reloads until model.static or
+		// live host.auth.list confirms the active directory.
+		a.cachedAuthDir = ""
+	}
 	a.tracker.UpdateConfig(cfg, "")
 	if !prevValid || (cfg.Enabled && !prevEnabled) || cfg.QuotaCacheTTL() != prevTTL {
 		select {
@@ -1109,6 +1114,15 @@ func (a *application) handleExecutorExecute(raw []byte) []byte {
 		}
 	}
 
+	if a.host != nil && a.inspectCommittedKey(req.AuthID, fp) != committedAuthActive {
+		return errorEnvelope(&pluginabi.Error{
+			Code:              pluginabi.ErrorCodeTransientRateLimit,
+			Message:           "Juice credential is disabled, deleted, or rotated; retry with current credential",
+			HTTPStatus:        http.StatusTooManyRequests,
+			RetryAfterSeconds: 1,
+		})
+	}
+
 	effectiveProxy := a.resolveProxyURL(cfg, proxyURL, "", false)
 	client, err := juice.NewClientWithProxy(cfg.BaseURL, effectiveProxy)
 	if err != nil {
@@ -1322,6 +1336,15 @@ func (a *application) handleExecutorExecuteStream(raw []byte) []byte {
 				RetryAfterSeconds: 1,
 			})
 		}
+	}
+
+	if a.host != nil && a.inspectCommittedKey(req.AuthID, fp) != committedAuthActive {
+		return errorEnvelope(&pluginabi.Error{
+			Code:              pluginabi.ErrorCodeTransientRateLimit,
+			Message:           "Juice credential is disabled, deleted, or rotated; retry with current credential",
+			HTTPStatus:        http.StatusTooManyRequests,
+			RetryAfterSeconds: 1,
+		})
 	}
 
 	effectiveProxy := a.resolveProxyURL(cfg, proxyURL, "", false)
@@ -2191,13 +2214,26 @@ func (a *application) refreshAllAccounts(baseCtx context.Context) (int, []string
 			authID = f.Name
 		}
 		if f.Disabled {
-			// CPA has registered this credential and explicitly disabled it:
-			// clear any post-add registration grace so Prune drops it immediately.
+			// Clear post-add registration grace only if CPA's in-memory disabled
+			// credential matches the currently tracked key (not a newer replacement
+			// written to disk via POST /accounts replace=true awaiting watcher sync).
 			if authID != "" {
-				a.tracker.ClearPendingRegistration(authID)
+				var getResp pluginapi.HostAuthGetResponse
+				if err := a.host(pluginabi.MethodHostAuthGet, pluginapi.HostAuthGetRequest{AuthIndex: f.AuthIndex}, &getResp); err == nil && len(getResp.JSON) > 0 {
+					if k, _, kErr := juice.ExtractAPIKey(getResp.JSON); kErr == nil {
+						a.tracker.ClearPendingRegistrationIfFingerprint(authID, juice.KeyFingerprint(k))
+					} else {
+						a.tracker.ClearPendingRegistration(authID)
+					}
+				} else {
+					a.tracker.ClearPendingRegistration(authID)
+				}
 			}
 			continue
 		}
+		// CPA has already registered this enabled credential; clear any post-add grace
+		// so a mid-refresh disable or delete can be pruned in this pass.
+		a.tracker.ClearPendingRegistration(authID)
 		known[authID] = struct{}{}
 		targets = append(targets, target{entry: f, authID: authID})
 	}
@@ -2254,6 +2290,7 @@ func (a *application) refreshAllAccounts(baseCtx context.Context) (int, []string
 		// during GetAccount is skipped (and removed from known so Prune drops it).
 		postStatus := a.inspectCommittedKey(t.authID, fp)
 		if postStatus == committedAuthDisabled || postStatus == committedAuthDisabledMismatch {
+			a.tracker.ClearPendingRegistration(t.authID)
 			delete(known, t.authID)
 			continue
 		}
@@ -2327,11 +2364,8 @@ func (a *application) refreshAccountAsync(cfg juice.Config, origFence juice.Writ
 		ctx, cancel := context.WithTimeout(workerCtx, 15*time.Second)
 		defer cancel()
 		snap, err := client.GetAccount(ctx, apiKey)
-		if a.host != nil {
-			postStatus := a.inspectCommittedKey(authID, fp)
-			if postStatus != committedAuthActive && !(postStatus == committedAuthNotFound && a.tracker.IsPendingRegistration(authID, a.now())) {
-				return
-			}
+		if a.host != nil && a.inspectCommittedKey(authID, fp) != committedAuthActive {
+			return
 		}
 		if err != nil {
 			var apiErr *juice.APIError

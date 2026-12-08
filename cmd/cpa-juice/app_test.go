@@ -186,6 +186,14 @@ func TestEndToEndRegressions(t *testing.T) {
 
 	host := func(method string, payload any, dst any) error {
 		switch method {
+		case pluginabi.MethodHostAuthList:
+			return json.Unmarshal([]byte(`{"files":[{"id":"juice-empty.json","name":"juice-empty.json","auth_index":"idx-empty","provider":"juice","type":"juice","disabled":false},{"id":"juice-funded.json","name":"juice-funded.json","auth_index":"idx-funded","provider":"juice","type":"juice","disabled":false}]}`), dst)
+		case pluginabi.MethodHostAuthGet:
+			b, _ := json.Marshal(payload)
+			if strings.Contains(string(b), "idx-empty") {
+				return json.Unmarshal([]byte(`{"json":{"type":"juice","api_key":"ms_live_empty_key_12345678","label":"empty"}}`), dst)
+			}
+			return json.Unmarshal([]byte(`{"json":{"type":"juice","api_key":"ms_live_funded_key_1234567","label":"funded"}}`), dst)
 		case pluginabi.MethodHostHTTPOperationOpen:
 			if callbackClosed.Load() {
 				return errors.New("host callback ID is not open")
@@ -2159,6 +2167,80 @@ func TestRound17PlaygroundSlotMidPostDebitDupNullLegacyProxyAndRollbackResume(t 
 	_, _ = aDisGrace.refreshAllAccounts(context.Background())
 	if sum := aDisGrace.tracker.Summary(time.Now()); sum.TotalAccounts != 0 {
 		t.Fatalf("registration grace kept disabled wallet in pool totals: %+v", sum)
+	}
+
+	// Round 36 regressions:
+	// 1. Disabled credential must be rejected by executor.execute before calling Juice POST /v1/generations.
+	var genCalls atomic.Int32
+	srvNoBill := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		genCalls.Add(1)
+		w.WriteHeader(http.StatusInternalServerError)
+	}))
+	defer srvNoBill.Close()
+	aNoBill := newApplication(func(method string, payload any, dst any) error {
+		switch method {
+		case pluginabi.MethodHostAuthList:
+			return json.Unmarshal([]byte(`{"files":[{"id":"dis-exec.json","name":"dis-exec.json","provider":"juice","type":"juice","disabled":true}]}`), dst)
+		case pluginabi.MethodHostAuthGet:
+			return json.Unmarshal([]byte(`{"json":{"type":"juice","api_key":"ms_live_dis_exec_key_12345"}}`), dst)
+		}
+		return nil
+	})
+	defer aNoBill.stop()
+	_ = callApp(t, aNoBill, pluginabi.MethodPluginRegister, map[string]any{
+		"schema_version": pluginabi.SchemaVersion,
+		"config_yaml":    []byte("enabled: true\nbase_url: " + srvNoBill.URL + "\n"),
+	})
+	_, fDE, _ := aNoBill.tracker.BeginObservation("dis-exec.json", juice.KeyFingerprint("ms_live_dis_exec_key_12345"), time.Now())
+	aNoBill.tracker.RecordAccount("dis-exec.json", "de", "ms_live_de", juice.KeyFingerprint("ms_live_dis_exec_key_12345"), juice.AccountSnapshot{
+		Enabled: true,
+		Credits: juice.AccountCredits{AvailableUSD: 3, BalanceUSD: 3, EstimatedPerDesignUSD: 0.6, DesignsLeft: 5},
+	}, fDE, time.Now())
+	execDis := callApp(t, aNoBill, pluginabi.MethodExecutorExecute, map[string]any{
+		"AuthID":          "dis-exec.json",
+		"AuthProvider":    "juice",
+		"Model":           "juice-1",
+		"OriginalRequest": []byte(`{"model":"juice-1","messages":[{"role":"user","content":"Make a page"}]}`),
+		"StorageJSON":     []byte(`{"type":"juice","api_key":"ms_live_dis_exec_key_12345"}`),
+	})
+	if execDis.OK || genCalls.Load() != 0 {
+		t.Fatalf("disabled credential reached POST /v1/generations: ok=%v calls=%d", execDis.OK, genCalls.Load())
+	}
+
+	// 2. Stale pre-watcher disabled entry (old key K1) must NOT clear registration grace of replacement key K2.
+	aRepGrace := newApplication(func(method string, payload any, dst any) error {
+		switch method {
+		case pluginabi.MethodHostAuthList:
+			return json.Unmarshal([]byte(`{"files":[{"id":"rep.json","name":"rep.json","provider":"juice","type":"juice","disabled":true}]}`), dst)
+		case pluginabi.MethodHostAuthGet:
+			return json.Unmarshal([]byte(`{"json":{"type":"juice","api_key":"ms_live_old_disabled_k1_12"}}`), dst)
+		}
+		return nil
+	})
+	defer aRepGrace.stop()
+	_, fRep, _ := aRepGrace.tracker.BeginObservation("rep.json", juice.KeyFingerprint("ms_live_new_replace_k2_123"), time.Now())
+	aRepGrace.tracker.RecordAccount("rep.json", "rep", "ms_live_k2", juice.KeyFingerprint("ms_live_new_replace_k2_123"), juice.AccountSnapshot{
+		Enabled: true,
+		Credits: juice.AccountCredits{AvailableUSD: 3, BalanceUSD: 3, EstimatedPerDesignUSD: 0.6, DesignsLeft: 5},
+	}, fRep, time.Now())
+	aRepGrace.tracker.MarkPendingRegistration("rep.json", time.Now().Add(15*time.Second))
+	_, _ = aRepGrace.refreshAllAccounts(context.Background())
+	if sum := aRepGrace.tracker.Summary(time.Now()); sum.TotalAccounts != 1 {
+		t.Fatalf("stale disabled entry cleared replacement key's registration grace: %+v", sum)
+	}
+
+	// 3. plugin.reconfigure must clear cachedAuthDir so POST /accounts cannot write into an old auth-dir before model.static updates it.
+	aAuthDir := newApplication(func(method string, payload any, dst any) error { return nil })
+	defer aAuthDir.stop()
+	_ = callApp(t, aAuthDir, pluginabi.MethodModelStatic, pluginapi.StaticModelRequest{
+		Host: pluginapi.HostConfigSummary{AuthDir: t.TempDir()},
+	})
+	_ = callApp(t, aAuthDir, pluginabi.MethodPluginReconfigure, map[string]any{
+		"schema_version": pluginabi.SchemaVersion,
+		"config_yaml":    []byte("enabled: true\n"),
+	})
+	if _, cachedDir := aAuthDir.getCachedHostInfo(); cachedDir != "" {
+		t.Fatalf("plugin.reconfigure retained stale cachedAuthDir: %q", cachedDir)
 	}
 }
 

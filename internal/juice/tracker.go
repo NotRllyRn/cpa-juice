@@ -864,10 +864,19 @@ func (t *Tracker) IsPendingRegistration(authID string, now time.Time) bool {
 // ClearPendingRegistration clears the post-add registration grace once CPA has
 // ingested the credential (e.g. and explicitly marked it disabled).
 func (t *Tracker) ClearPendingRegistration(authID string) {
+	t.ClearPendingRegistrationIfFingerprint(authID, "")
+}
+
+// ClearPendingRegistrationIfFingerprint clears the post-add registration grace
+// only when fingerprint is empty or matches the currently tracked key, so a
+// stale pre-watcher disabled entry cannot clear a replacement key's grace.
+func (t *Tracker) ClearPendingRegistrationIfFingerprint(authID, fingerprint string) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	if rec, ok := t.accounts[authID]; ok {
-		rec.pendingRegistrationUntil = time.Time{}
+		if fingerprint == "" || rec.keyFingerprint == "" || rec.keyFingerprint == fingerprint {
+			rec.pendingRegistrationUntil = time.Time{}
+		}
 	}
 }
 
