@@ -658,13 +658,21 @@ func TestRound9MalformedParseDeletedRPCAndConcurrentQuotaRefresh(t *testing.T) {
 	}))
 	defer srvConc.Close()
 
-	aConc := newApplication(func(method string, payload any, dst any) error { return nil })
+	storage := []byte(`{"type":"juice","api_key":"ms_live_healthy_key_123456"}`)
+	aConc := newApplication(func(method string, payload any, dst any) error {
+		switch method {
+		case pluginabi.MethodHostAuthList:
+			return json.Unmarshal([]byte(`{"files":[{"id":"healthy.json","name":"healthy.json","provider":"juice","type":"juice","disabled":false}]}`), dst)
+		case pluginabi.MethodHostAuthGet:
+			return json.Unmarshal([]byte(`{"json":{"type":"juice","api_key":"ms_live_healthy_key_123456"}}`), dst)
+		}
+		return nil
+	})
 	defer aConc.stop()
 	_ = callApp(t, aConc, pluginabi.MethodPluginRegister, map[string]any{
 		"schema_version": pluginabi.SchemaVersion,
 		"config_yaml":    []byte("enabled: true\nbase_url: " + srvConc.URL + "\n"),
 	})
-	storage := []byte(`{"type":"juice","api_key":"ms_live_healthy_key_123456"}`)
 	refDone := make(chan pluginabi.Envelope, 1)
 	go func() {
 		refDone <- callApp(t, aConc, pluginabi.MethodAuthRefresh, pluginapi.AuthRefreshRequest{
@@ -1712,5 +1720,91 @@ func TestRound17PlaygroundSlotMidPostDebitDupNullLegacyProxyAndRollbackResume(t 
 	defer aMismatch.stop()
 	if aMismatch.isHostCallbackAlive("cb-stale") {
 		t.Fatal("isHostCallbackAlive treated callback instance mismatch as alive")
+	}
+
+	// Round 30 regressions:
+	// - Deleted untracked credential on quota.fetch / quota.reset must NOT create a pool record.
+	aGone := newApplication(func(method string, payload any, dst any) error {
+		if method == pluginabi.MethodHostAuthList {
+			return json.Unmarshal([]byte(`{"files":[]}`), dst)
+		}
+		return nil
+	})
+	defer aGone.stop()
+	_ = callApp(t, aGone, pluginabi.MethodPluginRegister, map[string]any{
+		"schema_version": pluginabi.SchemaVersion,
+		"config_yaml":    []byte("enabled: true\nbase_url: " + srvDis.URL + "\n"),
+	})
+	qGone := callApp(t, aGone, pluginabi.MethodQuotaFetch, pluginapi.QuotaFetchRequest{
+		AuthID:      "deleted-untracked.json",
+		Provider:    "juice",
+		StorageJSON: []byte(`{"type":"juice","api_key":"ms_live_deleted_untracked_1"}`),
+	})
+	if qGone.OK {
+		t.Fatal("expected quota.fetch on deleted untracked credential to fail with 409")
+	}
+	if sum := aGone.tracker.Summary(time.Now()); sum.TotalAccounts != 0 {
+		t.Fatalf("quota.fetch added deleted untracked credential to pool: %+v", sum)
+	}
+	// - Disabling a credential mid-GetAccount must NOT update pool totals or return Success=true on quota.reset.
+	var midDisabled atomic.Bool
+	srvMidDis := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		midDisabled.Store(true)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"jsonrpc":"2.0","id":1,"result":{"structuredContent":{"auth":{"type":"api_key","id":"k_mid","name":"mid","prefix":"ms_live_mid"},"enabled":true,"active_jobs":0,"limits":{"max_active_jobs":12},"credits":{"available_usd":3,"balance_usd":3,"held_usd":0,"in_flight_designs":0,"estimated_per_design_usd":0.6,"designs_left":5,"billing_exempt":false}}}}`))
+	}))
+	defer srvMidDis.Close()
+	aMidDis := newApplication(func(method string, payload any, dst any) error {
+		switch method {
+		case pluginabi.MethodHostAuthList:
+			if midDisabled.Load() {
+				return json.Unmarshal([]byte(`{"files":[{"id":"mid.json","name":"mid.json","provider":"juice","type":"juice","disabled":true}]}`), dst)
+			}
+			return json.Unmarshal([]byte(`{"files":[{"id":"mid.json","name":"mid.json","provider":"juice","type":"juice","disabled":false}]}`), dst)
+		case pluginabi.MethodHostAuthGet:
+			return json.Unmarshal([]byte(`{"json":{"type":"juice","api_key":"ms_live_mid_disable_123456"}}`), dst)
+		}
+		return nil
+	})
+	defer aMidDis.stop()
+	_ = callApp(t, aMidDis, pluginabi.MethodPluginRegister, map[string]any{
+		"schema_version": pluginabi.SchemaVersion,
+		"config_yaml":    []byte("enabled: true\nbase_url: " + srvMidDis.URL + "\n"),
+	})
+	qrMid := callApp(t, aMidDis, pluginabi.MethodQuotaReset, pluginapi.QuotaResetRequest{
+		AuthID:      "mid.json",
+		Provider:    "juice",
+		StorageJSON: []byte(`{"type":"juice","api_key":"ms_live_mid_disable_123456"}`),
+	})
+	var qrMidResp pluginapi.QuotaResetResponse
+	_ = json.Unmarshal(qrMid.Result, &qrMidResp)
+	if qrMidResp.Success {
+		t.Fatalf("quota.reset returned Success=true after credential was disabled during GetAccount: %+v", qrMidResp)
+	}
+	// Reconciliation disabling mid-GetAccount must drop it from pool via Prune.
+	midDisabled.Store(false)
+	refreshed, _ := aMidDis.refreshAllAccounts(context.Background())
+	if refreshed != 0 {
+		t.Fatalf("expected 0 refreshed after mid-GetAccount disable, got %d", refreshed)
+	}
+	if sum := aMidDis.tracker.Summary(time.Now()); sum.TotalAccounts != 0 {
+		t.Fatalf("reconciliation kept mid-disabled credential in pool: %+v", sum)
+	}
+	// - Hot reconfigure must signal reconcilerWake to rearm the refresh timer.
+	aTimer := newApplication(func(method string, payload any, dst any) error { return nil })
+	defer aTimer.stop()
+	// Drain any initial signal.
+	select {
+	case <-aTimer.reconcilerWake:
+	default:
+	}
+	_ = callApp(t, aTimer, pluginabi.MethodPluginReconfigure, map[string]any{
+		"schema_version": pluginabi.SchemaVersion,
+		"config_yaml":    []byte("enabled: false\nquota_cache_seconds: 5\n"),
+	})
+	select {
+	case <-aTimer.reconcilerWake:
+	case <-time.After(time.Second):
+		t.Fatal("configure did not signal reconcilerWake to rearm refresh timer")
 	}
 }

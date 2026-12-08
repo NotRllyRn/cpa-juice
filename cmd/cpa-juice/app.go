@@ -42,6 +42,7 @@ type application struct {
 	cachedAuthDir    string
 	stopping         bool
 	reconcilerActive bool
+	reconcilerWake   chan struct{}
 	tracker          *juice.Tracker
 	host             hostFunc
 	ctx              context.Context
@@ -54,12 +55,13 @@ func newApplication(host hostFunc) *application {
 	cfg := juice.DefaultConfig()
 	ctx, cancel := context.WithCancel(context.Background())
 	return &application{
-		cfg:     cfg,
-		tracker: juice.NewTracker(cfg),
-		host:    host,
-		ctx:     ctx,
-		cancel:  cancel,
-		now:     time.Now,
+		cfg:            cfg,
+		reconcilerWake: make(chan struct{}, 1),
+		tracker:        juice.NewTracker(cfg),
+		host:           host,
+		ctx:            ctx,
+		cancel:         cancel,
+		now:            time.Now,
 	}
 }
 
@@ -180,6 +182,10 @@ func (a *application) configure(raw []byte, reconfigure bool) {
 	a.hasValidConfig = true
 	a.stopping = false
 	a.tracker.UpdateConfig(cfg, "")
+	select {
+	case a.reconcilerWake <- struct{}{}:
+	default:
+	}
 	if a.ctx == nil || a.ctx.Err() != nil {
 		a.ctx, a.cancel = context.WithCancel(context.Background())
 		a.reconcilerActive = false
@@ -224,6 +230,14 @@ func (a *application) runReconciler(ctx context.Context) {
 		case <-ctx.Done():
 			timer.Stop()
 			return
+		case <-a.reconcilerWake:
+			if !timer.Stop() {
+				select {
+				case <-timer.C:
+				default:
+				}
+			}
+			continue
 		case <-timer.C:
 		}
 		if ctx.Err() != nil || !ok {
@@ -1513,6 +1527,9 @@ func (a *application) handleQuotaFetch(raw []byte) []byte {
 	}
 	fp := juice.KeyFingerprint(apiKey)
 	prefix := juice.SanitizeKeyPrefix(apiKey)
+	// Capture the tracker fence BEFORE inspecting CPA's committed store so a
+	// concurrent key rotation cannot be undone by a paused verification.
+	cfg, fence, matched, exists := a.tracker.PeekObservationWithExists(req.AuthID, fp, a.now())
 	status := a.inspectCommittedKey(req.AuthID, fp)
 	if status == committedAuthKeyMismatch {
 		return errorEnvelope(&pluginabi.Error{
@@ -1521,32 +1538,17 @@ func (a *application) handleQuotaFetch(raw []byte) []byte {
 			HTTPStatus: http.StatusConflict,
 		})
 	}
-	var (
-		cfg         juice.Config
-		fence       juice.WriteFence
-		trackInPool bool
-	)
+	var trackInPool bool
 	if status == committedAuthDisabled {
 		// Disabled CPA credential (whether untracked, tracked pre-reconciliation,
 		// or pruned/tombstoned): return live quota without mutating pool totals.
-		cfg, _, _ = a.tracker.PeekObservation(req.AuthID, fp, a.now())
 		trackInPool = false
-	} else {
-		var matched bool
-		cfg, fence, matched = a.tracker.BeginObservation(req.AuthID, fp, a.now())
-		if !matched {
-			if status == committedAuthActive {
-				if adoptedCfg, adoptedFence, adopted := a.tracker.AdoptVerifiedKey(req.AuthID, fp, fence, a.now()); adopted {
-					cfg = adoptedCfg
-					fence = adoptedFence
-					trackInPool = true
-				} else {
-					return errorEnvelope(&pluginabi.Error{
-						Code:       pluginabi.ErrorCodeRequestScoped,
-						Message:    "quota fetch superseded by configuration or credential change; retry",
-						HTTPStatus: http.StatusConflict,
-					})
-				}
+	} else if !matched {
+		if status == committedAuthActive {
+			if adoptedCfg, adoptedFence, adopted := a.tracker.AdoptVerifiedKey(req.AuthID, fp, fence, a.now()); adopted {
+				cfg = adoptedCfg
+				fence = adoptedFence
+				trackInPool = true
 			} else {
 				return errorEnvelope(&pluginabi.Error{
 					Code:       pluginabi.ErrorCodeRequestScoped,
@@ -1555,8 +1557,34 @@ func (a *application) handleQuotaFetch(raw []byte) []byte {
 				})
 			}
 		} else {
-			trackInPool = true
+			return errorEnvelope(&pluginabi.Error{
+				Code:       pluginabi.ErrorCodeRequestScoped,
+				Message:    "quota fetch superseded by configuration or credential change; retry",
+				HTTPStatus: http.StatusConflict,
+			})
 		}
+	} else if !exists {
+		if a.host != nil && status != committedAuthActive {
+			// Deleted or uncommitted credential: do not create a new pool record.
+			return errorEnvelope(&pluginabi.Error{
+				Code:       pluginabi.ErrorCodeRequestScoped,
+				Message:    "quota fetch superseded by configuration or credential change; retry",
+				HTTPStatus: http.StatusConflict,
+			})
+		}
+		if adoptedCfg, adoptedFence, adopted := a.tracker.AdoptVerifiedKey(req.AuthID, fp, fence, a.now()); adopted {
+			cfg = adoptedCfg
+			fence = adoptedFence
+			trackInPool = true
+		} else {
+			return errorEnvelope(&pluginabi.Error{
+				Code:       pluginabi.ErrorCodeRequestScoped,
+				Message:    "quota fetch superseded by configuration or credential change; retry",
+				HTTPStatus: http.StatusConflict,
+			})
+		}
+	} else {
+		trackInPool = true
 	}
 
 	client, err := a.newClient(cfg, proxyURL, req.Host.ProxyURL, true)
@@ -1572,6 +1600,20 @@ func (a *application) handleQuotaFetch(raw []byte) []byte {
 	defer cancel()
 
 	snap, err := client.GetAccount(ctx, apiKey)
+	if trackInPool {
+		// Re-check disabled/key-rotation state after GetAccount so a credential
+		// disabled or rotated in flight never mutates pool totals.
+		postStatus := a.inspectCommittedKey(req.AuthID, fp)
+		if postStatus == committedAuthDisabled {
+			trackInPool = false
+		} else if postStatus == committedAuthKeyMismatch {
+			return errorEnvelope(&pluginabi.Error{
+				Code:       pluginabi.ErrorCodeRequestScoped,
+				Message:    "quota fetch superseded by configuration or credential change; retry",
+				HTTPStatus: http.StatusConflict,
+			})
+		}
+	}
 	if err != nil {
 		var apiErr *juice.APIError
 		if trackInPool && errors.As(err, &apiErr) {
@@ -1630,6 +1672,7 @@ func (a *application) handleQuotaReset(raw []byte) []byte {
 	}
 	fp := juice.KeyFingerprint(apiKey)
 	prefix := juice.SanitizeKeyPrefix(apiKey)
+	cfg, fence, matched, exists := a.tracker.PeekObservationWithExists(req.AuthID, fp, a.now())
 	status := a.inspectCommittedKey(req.AuthID, fp)
 	if status == committedAuthDisabled {
 		return okEnvelope(pluginapi.QuotaResetResponse{
@@ -1643,7 +1686,6 @@ func (a *application) handleQuotaReset(raw []byte) []byte {
 			Message: "refresh was superseded by newer account state; retry",
 		})
 	}
-	cfg, fence, matched := a.tracker.BeginObservation(req.AuthID, fp, a.now())
 	if !matched {
 		if status == committedAuthActive {
 			if adoptedCfg, adoptedFence, adopted := a.tracker.AdoptVerifiedKey(req.AuthID, fp, fence, a.now()); adopted {
@@ -1661,6 +1703,22 @@ func (a *application) handleQuotaReset(raw []byte) []byte {
 				Message: "refresh was superseded by newer account state; retry",
 			})
 		}
+	} else if !exists {
+		if a.host != nil && status != committedAuthActive {
+			return okEnvelope(pluginapi.QuotaResetResponse{
+				Success: false,
+				Message: "refresh was superseded by newer account state; retry",
+			})
+		}
+		if adoptedCfg, adoptedFence, adopted := a.tracker.AdoptVerifiedKey(req.AuthID, fp, fence, a.now()); adopted {
+			cfg = adoptedCfg
+			fence = adoptedFence
+		} else {
+			return okEnvelope(pluginapi.QuotaResetResponse{
+				Success: false,
+				Message: "refresh was superseded by newer account state; retry",
+			})
+		}
 	}
 
 	client, err := a.newClient(cfg, proxyURL, req.Host.ProxyURL, true)
@@ -1671,6 +1729,19 @@ func (a *application) handleQuotaReset(raw []byte) []byte {
 	defer cancel()
 
 	snap, err := client.GetAccount(ctx, apiKey)
+	postStatus := a.inspectCommittedKey(req.AuthID, fp)
+	if postStatus == committedAuthDisabled {
+		return okEnvelope(pluginapi.QuotaResetResponse{
+			Success: false,
+			Message: "credential is disabled in CPA",
+		})
+	}
+	if postStatus == committedAuthKeyMismatch {
+		return okEnvelope(pluginapi.QuotaResetResponse{
+			Success: false,
+			Message: "refresh was superseded by newer account state; retry",
+		})
+	}
 	if err != nil {
 		var apiErr *juice.APIError
 		if errors.As(err, &apiErr) {
@@ -2105,9 +2176,17 @@ func (a *application) refreshAllAccounts(baseCtx context.Context) (int, []string
 		ctx, cancel := context.WithTimeout(baseCtx, 15*time.Second)
 		snap, err := client.GetAccount(ctx, apiKey)
 		cancel()
-		// Re-verify the auth file on disk still holds the same key before committing
-		// quota/error state so a file deleted or rotated during GetAccount is skipped
-		// (and deleted files are removed from known so Prune drops them in this pass).
+		// Re-verify the auth is still enabled and holds the same key before
+		// committing quota/error state so a file disabled, deleted, or rotated
+		// during GetAccount is skipped (and removed from known so Prune drops it).
+		postStatus := a.inspectCommittedKey(t.authID, fp)
+		if postStatus == committedAuthDisabled {
+			delete(known, t.authID)
+			continue
+		}
+		if postStatus == committedAuthKeyMismatch {
+			continue
+		}
 		if strings.TrimSpace(t.entry.Path) != "" {
 			afterRaw, readErr := a.readAuthJSON(t.entry)
 			if readErr != nil {

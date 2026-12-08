@@ -13,32 +13,60 @@ extern void goPluginShutdown(void);
 #define MAX_PLUGIN_SLOTS 256
 
 static pthread_mutex_t host_api_mu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t host_api_cond = PTHREAD_COND_INITIALIZER;
 static cliproxy_host_api host_api;
 static cliproxy_host_api slot_host_api[MAX_PLUGIN_SLOTS];
 static int slot_active[MAX_PLUGIN_SLOTS];
 static int slot_quiesced[MAX_PLUGIN_SLOTS];
+static int slot_inflight[MAX_PLUGIN_SLOTS];
 static int slot_prev_owner[MAX_PLUGIN_SLOTS];
 static int owner_slot = -1;
 static int draining = 0;
 
 static int c_plugin_call_slot(int slot, const char* method, const uint8_t* req, size_t len, cliproxy_buffer* out) {
+	int is_quiesce = (method != NULL && strcmp(method, "plugin.quiesce") == 0);
+	int is_resume = (method != NULL && (strcmp(method, "plugin.register") == 0 || strcmp(method, "plugin.reconfigure") == 0));
+	int is_shutdown = (method != NULL && strcmp(method, "plugin.shutdown") == 0);
+	int counted = 0;
+
 	pthread_mutex_lock(&host_api_mu);
 	int is_owner = (slot >= 0 && slot < MAX_PLUGIN_SLOTS && slot == owner_slot && slot_active[slot]);
-	if (is_owner && slot_quiesced[slot] && method != NULL &&
-	    (strcmp(method, "plugin.register") == 0 || strcmp(method, "plugin.reconfigure") == 0)) {
-		// Active owner resumed (e.g. after hot-reload rollback).
-		slot_quiesced[slot] = 0;
+	if (is_owner) {
+		if (is_resume && slot_quiesced[slot]) {
+			// Active owner resumed (e.g. after hot-reload rollback).
+			slot_quiesced[slot] = 0;
+		} else if (is_quiesce) {
+			// Block new non-lifecycle RPCs on this slot immediately while quiescing.
+			slot_quiesced[slot] = 1;
+		} else if (slot_quiesced[slot] && !is_shutdown) {
+			// Quiesced slot must not admit new non-lifecycle RPCs.
+			is_owner = 0;
+		}
+		if (is_owner && !is_quiesce) {
+			slot_inflight[slot]++;
+			counted = 1;
+		}
 	}
 	pthread_mutex_unlock(&host_api_mu);
 
 	int rc = goPluginCall(is_owner, (char*)method, (uint8_t*)req, len, out);
-	if (method != NULL && strcmp(method, "plugin.quiesce") == 0) {
-		pthread_mutex_lock(&host_api_mu);
-		if (slot >= 0 && slot < MAX_PLUGIN_SLOTS && slot_active[slot]) {
-			slot_quiesced[slot] = 1;
+
+	pthread_mutex_lock(&host_api_mu);
+	if (counted) {
+		slot_inflight[slot]--;
+		if (slot_inflight[slot] == 0) {
+			pthread_cond_broadcast(&host_api_cond);
 		}
-		pthread_mutex_unlock(&host_api_mu);
 	}
+	if (is_quiesce && slot >= 0 && slot < MAX_PLUGIN_SLOTS && slot_active[slot]) {
+		slot_quiesced[slot] = 1;
+		// Drain any RPC admitted on this slot before quiesce began so no paused
+		// retired RPC can cross into a replacement client's lifecycle.
+		while (slot_inflight[slot] > 0) {
+			pthread_cond_wait(&host_api_cond, &host_api_mu);
+		}
+	}
+	pthread_mutex_unlock(&host_api_mu);
 	return rc;
 }
 
@@ -144,9 +172,9 @@ int cliproxy_plugin_init(const cliproxy_host_api* host, cliproxy_plugin_api* plu
 	}
 	int free_slot = -1;
 	for (int i = 0; i < MAX_PLUGIN_SLOTS; i++) {
-		if (slot_active[i] && !slot_quiesced[i]) {
+		if (slot_active[i] && (!slot_quiesced[i] || slot_inflight[i] > 0)) {
 			pthread_mutex_unlock(&host_api_mu);
-			// Reject overlapping initialization while an unquiesced owner is active.
+			// Reject overlapping initialization while an unquiesced or in-flight owner is active.
 			return 1;
 		}
 		if (!slot_active[i] && free_slot < 0) {
