@@ -1087,6 +1087,7 @@ func (a *application) handleExecutorExecute(raw []byte) []byte {
 				a.tracker.RecordAPIError(req.AuthID, fp, wrappedAPI, fence, a.now())
 			}
 			a.tracker.MarkReservationAccepted(req.AuthID, resID, fence, a.now())
+			a.tracker.MarkNeedsReconcile(req.AuthID, fence, a.now())
 			shouldRefresh = true
 			return errorEnvelope(juice.MapErrorToPluginError(err, cfg, false))
 		}
@@ -1107,11 +1108,19 @@ func (a *application) handleExecutorExecute(raw []byte) []byte {
 
 	gen, err = client.WaitForGeneration(ctx, apiKey, gen, cfg.PollInterval(), cfg.MaxWait(), nil)
 	if err != nil {
+		var apiErr *juice.APIError
+		if errors.As(err, &apiErr) {
+			a.tracker.RecordAPIError(req.AuthID, fp, apiErr, fence, a.now())
+		}
 		return errorEnvelope(juice.MapErrorToPluginError(err, cfg, true))
 	}
 
 	html, err := client.GetGenerationHTML(ctx, apiKey, gen.ID)
 	if err != nil {
+		var apiErr *juice.APIError
+		if errors.As(err, &apiErr) {
+			a.tracker.RecordAPIError(req.AuthID, fp, apiErr, fence, a.now())
+		}
 		return errorEnvelope(juice.MapErrorToPluginError(err, cfg, true))
 	}
 
@@ -1296,6 +1305,7 @@ func (a *application) handleExecutorExecuteStream(raw []byte) []byte {
 				a.tracker.RecordAPIError(req.AuthID, fp, wrappedAPI, fence, a.now())
 			}
 			a.tracker.MarkReservationAccepted(req.AuthID, resID, fence, a.now())
+			a.tracker.MarkNeedsReconcile(req.AuthID, fence, a.now())
 			shouldRefreshOnExit = true
 			return errorEnvelope(juice.MapErrorToPluginError(err, cfg, false))
 		}
@@ -1375,6 +1385,10 @@ func (a *application) handleExecutorExecuteStream(raw []byte) []byte {
 			}
 		})
 		if err != nil {
+			var apiErr *juice.APIError
+			if errors.As(err, &apiErr) {
+				a.tracker.RecordAPIError(authID, fp, apiErr, fence, a.now())
+			}
 			detail := juice.MapErrorToPluginError(err, cfg, true)
 			if detail != nil {
 				detail.Code = pluginabi.ErrorCodeStreamTruncated
@@ -1385,6 +1399,10 @@ func (a *application) handleExecutorExecuteStream(raw []byte) []byte {
 
 		html, err := client.GetGenerationHTML(streamCtx, apiKey, finalGen.ID)
 		if err != nil {
+			var apiErr *juice.APIError
+			if errors.As(err, &apiErr) {
+				a.tracker.RecordAPIError(authID, fp, apiErr, fence, a.now())
+			}
 			detail := juice.MapErrorToPluginError(err, cfg, true)
 			if detail != nil {
 				detail.Code = pluginabi.ErrorCodeStreamTruncated

@@ -547,8 +547,10 @@ func (t *Tracker) RecordAPIError(authID, fingerprint string, apiErr *APIError, f
 	st := &rec.state
 	switch {
 	case apiErr.HTTPStatus == 402 && apiErr.WireCode == "INSUFFICIENT_FUNDS":
-		rec.watermark = startedAt
-		rec.lastVerifiedAt = startedAt
+		if now.After(rec.watermark) {
+			rec.watermark = now
+		}
+		rec.lastVerifiedAt = now
 		rec.needsReconcile = false
 		st.LastError = apiErr.PublicMessage()
 		held, bal, inFlight, est := ClassifyInsufficientFunds(apiErr.Details)
@@ -580,8 +582,10 @@ func (t *Tracker) RecordAPIError(authID, fingerprint string, apiErr *APIError, f
 		}
 
 	case apiErr.HTTPStatus == 429 && apiErr.WireCode == "TOO_MANY_REQUESTS":
-		rec.watermark = startedAt
-		rec.lastVerifiedAt = startedAt
+		if now.After(rec.watermark) {
+			rec.watermark = now
+		}
+		rec.lastVerifiedAt = now
 		st.LastError = apiErr.PublicMessage()
 		if apiErr.Details != nil {
 			if apiErr.Details.ActiveJobs != nil {
@@ -600,16 +604,20 @@ func (t *Tracker) RecordAPIError(authID, fingerprint string, apiErr *APIError, f
 		st.CooldownUntil = rec.serverCooldownUntil
 
 	case apiErr.HTTPStatus == 401 && apiErr.WireCode == "UNAUTHORIZED":
-		rec.watermark = startedAt
-		rec.lastVerifiedAt = startedAt
+		if now.After(rec.watermark) {
+			rec.watermark = now
+		}
+		rec.lastVerifiedAt = now
 		rec.needsReconcile = false
 		st.LastError = apiErr.PublicMessage()
 		st.State = StateUnauthorized
 		st.CooldownUntil = now.Add(t.cfg.ExhaustedCooldown())
 
 	case apiErr.HTTPStatus == 403 && apiErr.WireCode == "PLATFORM_ACCESS_DISABLED":
-		rec.watermark = startedAt
-		rec.lastVerifiedAt = startedAt
+		if now.After(rec.watermark) {
+			rec.watermark = now
+		}
+		rec.lastVerifiedAt = now
 		rec.needsReconcile = false
 		st.LastError = apiErr.PublicMessage()
 		st.Enabled = false
@@ -663,6 +671,30 @@ func (t *Tracker) TryReserve(authID, resID string, fence WriteFence, now time.Ti
 		startedAt:   now,
 	}
 	return true
+}
+
+// MarkNeedsReconcile blocks new admission on authID until a fresh RecordAccount
+// started at or after now reconciles live capacity (e.g. after an ambiguous create).
+func (t *Tracker) MarkNeedsReconcile(authID string, fence WriteFence, now time.Time) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if fence.Epoch != 0 && fence.Epoch != t.epoch {
+		return
+	}
+	rec, ok := t.accounts[authID]
+	if !ok {
+		return
+	}
+	if fence.CredVersion != 0 && fence.CredVersion != rec.credVersion {
+		return
+	}
+	if rec.state.State == StateUnauthorized || rec.state.State == StateDisabled {
+		return
+	}
+	rec.needsReconcile = true
+	if now.After(rec.watermark) {
+		rec.watermark = now
+	}
 }
 
 func (t *Tracker) MarkReservationAccepted(authID, resID string, fence WriteFence, acceptedAt time.Time) {

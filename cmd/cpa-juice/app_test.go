@@ -1524,4 +1524,31 @@ func TestRound17PlaygroundSlotMidPostDebitDupNullLegacyProxyAndRollbackResume(t 
 	if !pickRev.Reject || pickRev.HTTPStatus != http.StatusServiceUnavailable || pickRev.RejectCode != "auth_unavailable" {
 		t.Fatalf("revoked key after needsReconcile reported wrong status/code: %+v", pickRev)
 	}
+
+	// 7. Round 23 regressions:
+	// - Delayed quota read started BEFORE 402 observation must NOT overwrite confirmed 402.
+	_, fD402, _ := tr.BeginObservation("d402.json", "fp-d402", now)
+	tr.RecordAccount("d402.json", "d402", "ms_live_d...", "fp-d402", juice.AccountSnapshot{
+		Enabled: true, ActiveJobs: 0, Limits: juice.AccountLimits{MaxActiveJobs: &max2},
+		Credits: juice.AccountCredits{AvailableUSD: 0.6, BalanceUSD: 0.6, EstimatedPerDesignUSD: 0.6, DesignsLeft: 1},
+	}, fD402, now)
+	_, fCr, _ := tr.BeginObservation("d402.json", "fp-d402", now.Add(time.Second))
+	_, fStalledQ, _ := tr.BeginObservation("d402.json", "fp-d402", now.Add(2*time.Second))
+	tr.RecordAPIError("d402.json", "fp-d402", &juice.APIError{HTTPStatus: 402, Code: "INSUFFICIENT_FUNDS", WireCode: "INSUFFICIENT_FUNDS"}, fCr, now.Add(3*time.Second))
+	if _, accepted := tr.RecordAccount("d402.json", "d402", "ms_live_d...", "fp-d402", juice.AccountSnapshot{
+		Enabled: true, ActiveJobs: 0, Limits: juice.AccountLimits{MaxActiveJobs: &max2},
+		Credits: juice.AccountCredits{AvailableUSD: 0.6, BalanceUSD: 0.6, EstimatedPerDesignUSD: 0.6, DesignsLeft: 1},
+	}, fStalledQ, now.Add(4*time.Second)); accepted {
+		t.Fatal("delayed quota read started before 402 observation overwrote confirmed 402")
+	}
+	// - MarkNeedsReconcile blocks admission after ambiguous create until fresh snapshot.
+	_, fAmb, _ := tr.BeginObservation("amb.json", "fp-amb", now)
+	tr.RecordAccount("amb.json", "amb", "ms_live_a...", "fp-amb", juice.AccountSnapshot{
+		Enabled: true, ActiveJobs: 0, Limits: juice.AccountLimits{MaxActiveJobs: &max2},
+		Credits: juice.AccountCredits{AvailableUSD: 3.0, BalanceUSD: 3.0, EstimatedPerDesignUSD: 0.6, DesignsLeft: 5},
+	}, fAmb, now)
+	tr.MarkNeedsReconcile("amb.json", fAmb, now.Add(time.Second))
+	if tr.TryReserve("amb.json", "rAmb2", fAmb, now.Add(2*time.Second)) {
+		t.Fatal("MarkNeedsReconcile did not block admission after ambiguous create")
+	}
 }
