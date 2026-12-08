@@ -147,7 +147,7 @@ func (a *application) prepareAuthRoute(
 
 // verifyPostAccount re-checks committed key identity, disabled state, pending
 // disk file, and effective route/proxy after GetAccount returns.
-func (a *application) verifyPostAccount(s *authRouteSession, allowDisabled bool) (postSnap hostSnapshot, postProxy string, kind authRouteErrKind) {
+func (a *application) verifyPostAccount(s *authRouteSession, allowDisabled, reenableOnActive bool) (postSnap hostSnapshot, postProxy string, kind authRouteErrKind) {
 	if a.host == nil {
 		postSnap = a.operationalHostSnapshotFull()
 		return postSnap, "", authRouteOK
@@ -163,7 +163,9 @@ func (a *application) verifyPostAccount(s *authRouteSession, allowDisabled bool)
 		}
 		s.trackInPool = false
 	case committedAuthActive:
-		// ok
+		if reenableOnActive {
+			s.trackInPool = true
+		}
 	case committedAuthNotFound:
 		if s.wasPending && a.tracker.IsPendingRegistration(s.authID, a.now()) {
 			diskProxy, okDisk := a.verifyPendingDiskFile(s.authID, s.fp)
@@ -192,10 +194,11 @@ func (a *application) adoptIfNeeded(s *authRouteSession, preserveStartedAt bool)
 		return true
 	}
 	obsStartedAt := s.fence.StartedAt
-	if !preserveStartedAt && obsStartedAt.IsZero() {
-		obsStartedAt = a.now()
+	adoptNow := obsStartedAt
+	if preserveStartedAt || adoptNow.IsZero() {
+		adoptNow = a.now()
 	}
-	adoptedCfg, adoptedFence, adopted := a.tracker.AdoptVerifiedKey(s.authID, s.fp, s.fence, obsStartedAt)
+	adoptedCfg, adoptedFence, adopted := a.tracker.AdoptVerifiedKey(s.authID, s.fp, s.fence, adoptNow)
 	if !adopted {
 		return false
 	}
@@ -361,7 +364,7 @@ func (a *application) handleAuthRefresh(raw []byte) []byte {
 	defer cancel()
 	snap, err := s.client.GetAccount(ctx, apiKey)
 
-	if _, _, postKind := a.verifyPostAccount(s, true); postKind != authRouteOK {
+	if _, _, postKind := a.verifyPostAccount(s, true, true); postKind != authRouteOK {
 		return errorEnvelope(&pluginabi.Error{
 			Code:       pluginabi.ErrorCodeRequestScoped,
 			Message:    "auth refresh superseded by proxy or configuration change; retry",
@@ -492,7 +495,7 @@ func (a *application) handleModelsForAuth(raw []byte) []byte {
 	client := s.client
 	if s.needsAdopt || a.tracker.ShouldRefresh(s.authID, a.now()) {
 		snap, accErr := client.GetAccount(ctx, apiKey)
-		postSnap, postProxy, postKind := a.verifyPostAccount(s, false)
+		postSnap, postProxy, postKind := a.verifyPostAccount(s, false, false)
 		stillTrack := true
 		if postKind != authRouteOK {
 			if postKind == authRouteDisabled || !postSnap.operational ||
@@ -600,7 +603,7 @@ func (a *application) handleQuotaFetch(raw []byte) []byte {
 	defer cancel()
 	snap, err := s.client.GetAccount(ctx, apiKey)
 
-	if _, _, postKind := a.verifyPostAccount(s, true); postKind != authRouteOK {
+	if _, _, postKind := a.verifyPostAccount(s, true, false); postKind != authRouteOK {
 		return supersededErr()
 	}
 	if !a.adoptIfNeeded(s, false) {
@@ -690,7 +693,7 @@ func (a *application) handleQuotaReset(raw []byte) []byte {
 	defer cancel()
 	snap, err := s.client.GetAccount(ctx, apiKey)
 
-	switch _, _, postKind := a.verifyPostAccount(s, false); postKind {
+	switch _, _, postKind := a.verifyPostAccount(s, false, false); postKind {
 	case authRouteDisabled:
 		return okEnvelope(pluginapi.QuotaResetResponse{Success: false, Message: "credential is disabled in CPA"})
 	case authRouteSuperseded:

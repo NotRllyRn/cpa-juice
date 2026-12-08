@@ -57,6 +57,7 @@ type application struct {
 
 func newApplication(host hostFunc) *application {
 	cfg := juice.DefaultConfig()
+	ctx, cancel := context.WithCancel(context.Background())
 	return &application{
 		cfg:                 cfg,
 		hasValidConfig:      false,
@@ -64,6 +65,8 @@ func newApplication(host hostFunc) *application {
 		tracker:             juice.NewTracker(cfg),
 		host:                host,
 		now:                 time.Now,
+		ctx:                 ctx,
+		cancel:              cancel,
 		reconcilerWake:      make(chan struct{}, 1),
 	}
 }
