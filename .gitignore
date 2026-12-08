@@ -1,0 +1,6 @@
+dist/
+*.so
+dist/*.h
+.env
+*.secret
+coverage.out

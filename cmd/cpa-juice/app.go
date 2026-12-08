@@ -1,0 +1,1739 @@
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"math"
+	"net/http"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/NotRllyRn/cpa-juice/internal/juice"
+	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginabi"
+	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginapi"
+	"github.com/router-for-me/CLIProxyAPI/v8/sdk/translator"
+)
+
+const (
+	pluginName    = "cpa-juice"
+	pluginVersion = "0.1.0"
+	pluginRepo    = "https://github.com/NotRllyRn/cpa-juice"
+)
+
+type hostFunc func(method string, payload any, dst any) error
+
+type application struct {
+	mu               sync.RWMutex
+	addMu            sync.Mutex // serializes POST /v0/management/cpa-juice/accounts
+	cfg              juice.Config
+	configErr        string
+	hasValidConfig   bool
+	cachedHostProxy  string
+	cachedAuthDir    string
+	stopping         bool
+	reconcilerActive bool
+	tracker          *juice.Tracker
+	host             hostFunc
+	ctx              context.Context
+	cancel           context.CancelFunc
+	wg               sync.WaitGroup
+	now              func() time.Time
+}
+
+func newApplication(host hostFunc) *application {
+	cfg := juice.DefaultConfig()
+	ctx, cancel := context.WithCancel(context.Background())
+	return &application{
+		cfg:     cfg,
+		tracker: juice.NewTracker(cfg),
+		host:    host,
+		ctx:     ctx,
+		cancel:  cancel,
+		now:     time.Now,
+	}
+}
+
+func (a *application) getConfig() (juice.Config, string, bool) {
+	a.mu.RLock()
+	defer a.mu.RUnlock()
+	return a.cfg, a.configErr, a.hasValidConfig
+}
+
+func (a *application) isOperational() (juice.Config, string, bool) {
+	a.mu.RLock()
+	defer a.mu.RUnlock()
+	if !a.hasValidConfig {
+		if a.configErr != "" {
+			return a.cfg, "cpa-juice configuration invalid: " + a.configErr, false
+		}
+		return a.cfg, "cpa-juice plugin is not configured", false
+	}
+	if !a.cfg.Enabled {
+		return a.cfg, "cpa-juice plugin is disabled", false
+	}
+	return a.cfg, "", true
+}
+
+func (a *application) recordHostSummary(host pluginapi.HostConfigSummary) {
+	proxy := strings.TrimSpace(host.ProxyURL)
+	authDir := strings.TrimSpace(host.AuthDir)
+	if proxy == "" && authDir == "" {
+		return
+	}
+	a.mu.Lock()
+	if proxy != "" {
+		a.cachedHostProxy = proxy
+	}
+	if authDir != "" {
+		a.cachedAuthDir = authDir
+	}
+	a.mu.Unlock()
+}
+
+func (a *application) getCachedHostInfo() (proxyURL, authDir string) {
+	a.mu.RLock()
+	defer a.mu.RUnlock()
+	return a.cachedHostProxy, a.cachedAuthDir
+}
+
+func (a *application) beginWork() (context.Context, bool) {
+	a.mu.RLock()
+	defer a.mu.RUnlock()
+	if a.stopping || a.ctx == nil || a.ctx.Err() != nil {
+		return nil, false
+	}
+	a.wg.Add(1)
+	return a.ctx, true
+}
+
+func (a *application) endWork() {
+	a.wg.Done()
+}
+
+// configure parses and applies plugin configuration.
+// On invalid reconfigure, the previous valid configuration is preserved so CPA
+// keeps routes and models online while recording configErr in status.
+// On invalid initial register, the plugin fails closed (hasValidConfig=false,
+// Enabled=false) so no handler sends credentials upstream.
+func (a *application) configure(raw []byte, reconfigure bool) {
+	var req struct {
+		ConfigYAML    []byte `json:"config_yaml"`
+		SchemaVersion uint32 `json:"schema_version"`
+	}
+	var parseErr error
+	if len(raw) > 0 {
+		if err := json.Unmarshal(raw, &req); err != nil {
+			parseErr = fmt.Errorf("invalid plugin lifecycle request JSON: %w", err)
+		}
+	}
+	var cfg juice.Config
+	if parseErr == nil {
+		cfg, parseErr = juice.ParseConfig(req.ConfigYAML)
+	}
+
+	a.mu.Lock()
+	defer a.mu.Unlock()
+
+	if parseErr != nil {
+		a.configErr = parseErr.Error()
+		if !reconfigure || !a.hasValidConfig {
+			badCfg := juice.DefaultConfig()
+			badCfg.Enabled = false
+			a.cfg = badCfg
+			a.hasValidConfig = false
+			a.tracker.UpdateConfig(badCfg, a.configErr)
+		} else {
+			a.tracker.SetConfigError(a.configErr)
+		}
+		return
+	}
+
+	a.cfg = cfg
+	a.configErr = ""
+	a.hasValidConfig = true
+	a.stopping = false
+	a.tracker.UpdateConfig(cfg, "")
+	if a.ctx == nil || a.ctx.Err() != nil {
+		a.ctx, a.cancel = context.WithCancel(context.Background())
+		a.reconcilerActive = false
+	}
+	if cfg.Enabled && !a.reconcilerActive {
+		a.reconcilerActive = true
+		ctx := a.ctx
+		a.wg.Add(1)
+		go a.runReconciler(ctx)
+	}
+}
+
+func (a *application) stop() {
+	a.mu.Lock()
+	a.stopping = true
+	a.reconcilerActive = false
+	cancel := a.cancel
+	a.mu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+	a.wg.Wait()
+}
+
+func (a *application) runReconciler(ctx context.Context) {
+	defer a.wg.Done()
+	defer func() {
+		_ = recover()
+		a.mu.Lock()
+		a.reconcilerActive = false
+		a.mu.Unlock()
+	}()
+	for {
+		cfg, _, ok := a.isOperational()
+		interval := cfg.QuotaCacheTTL()
+		if interval < 5*time.Second {
+			interval = 5 * time.Second
+		}
+		timer := time.NewTimer(interval)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return
+		case <-timer.C:
+		}
+		if ctx.Err() != nil || !ok {
+			continue
+		}
+		if _, _, stillOK := a.isOperational(); !stillOK {
+			continue
+		}
+		_, _ = a.refreshAllAccounts(ctx)
+	}
+}
+
+// resolveProxyURL applies one consistent proxy precedence for all Juice egress:
+//
+//	auth proxy_url > request host proxy_url > cached CPA host proxy_url > plugin config proxy_url > global CPA proxy-url > direct
+func (a *application) resolveProxyURL(cfg juice.Config, authProxy, reqHostProxy string) string {
+	if p := strings.TrimSpace(authProxy); p != "" {
+		return p
+	}
+	if p := strings.TrimSpace(reqHostProxy); p != "" {
+		return p
+	}
+	cachedProxy, _ := a.getCachedHostInfo()
+	if p := strings.TrimSpace(cachedProxy); p != "" {
+		return p
+	}
+	if p := strings.TrimSpace(cfg.ProxyURL); p != "" {
+		return p
+	}
+	return strings.TrimSpace(cfg.GlobalProxyURL)
+}
+
+func (a *application) newClient(cfg juice.Config, authProxy, reqHostProxy string) (*juice.Client, error) {
+	effectiveProxy := a.resolveProxyURL(cfg, authProxy, reqHostProxy)
+	return juice.NewClientWithProxy(cfg.BaseURL, effectiveProxy)
+}
+
+// isHostCallbackAlive probes whether CPA's caller request context is still open.
+func (a *application) isHostCallbackAlive(hostCallbackID string) bool {
+	if strings.TrimSpace(hostCallbackID) == "" || a.host == nil {
+		return true
+	}
+	var openResp struct {
+		OperationID string `json:"operation_id"`
+	}
+	err := a.host(pluginabi.MethodHostHTTPOperationOpen, map[string]any{
+		"host_callback_id": hostCallbackID,
+	}, &openResp)
+	if err != nil {
+		msg := strings.ToLower(err.Error())
+		if strings.Contains(msg, "not open") || strings.Contains(msg, "closed") ||
+			strings.Contains(msg, "canceled") || strings.Contains(msg, "expired") ||
+			strings.Contains(msg, "not found") {
+			return false
+		}
+		return true
+	}
+	if openResp.OperationID != "" {
+		_ = a.host(pluginabi.MethodHostHTTPCancel, map[string]any{
+			"host_callback_id": hostCallbackID,
+			"operation_id":     openResp.OperationID,
+		}, nil)
+	}
+	return true
+}
+
+// startDisconnectWatcher polls CPA's callback liveness while ctx is active and
+// immediately cancels ctx on caller disconnect so active create/poll/HTML HTTP
+// I/O is interrupted without waiting for the current poll to return.
+func (a *application) startDisconnectWatcher(ctx context.Context, cancel context.CancelFunc, hostCallbackID string) func() {
+	if strings.TrimSpace(hostCallbackID) == "" || a.host == nil {
+		return func() {}
+	}
+	done := make(chan struct{})
+	var stopOnce sync.Once
+	go func() {
+		defer func() {
+			_ = recover()
+		}()
+		ticker := time.NewTicker(250 * time.Millisecond)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-done:
+				return
+			case <-ticker.C:
+				if !a.isHostCallbackAlive(hostCallbackID) {
+					cancel()
+					return
+				}
+			}
+		}
+	}()
+	return func() {
+		stopOnce.Do(func() { close(done) })
+	}
+}
+
+func (a *application) handle(method string, raw []byte) []byte {
+	switch method {
+	case pluginabi.MethodPluginRegister, pluginabi.MethodPluginReconfigure:
+		a.configure(raw, method == pluginabi.MethodPluginReconfigure)
+		return okEnvelope(pluginRegistration())
+	case pluginabi.MethodPluginQuiesce, pluginabi.MethodPluginShutdown:
+		a.stop()
+		return okEnvelope(struct{}{})
+
+	// AuthProvider
+	case pluginabi.MethodAuthIdentifier:
+		return okEnvelope(map[string]any{
+			"identifier": juice.ProviderID,
+			"entries": []map[string]any{
+				{"identifier": juice.ProviderID, "name": "Juice (API Key)"},
+			},
+		})
+	case pluginabi.MethodAuthParse:
+		return a.handleAuthParse(raw)
+	case pluginabi.MethodAuthLoginStart:
+		return errorEnvelope(&pluginabi.Error{
+			Code:       pluginabi.ErrorCodeRequestScoped,
+			Message:    "Juice uses API keys (ms_live_...). Add an auth JSON file with {\"type\":\"juice\",\"api_key\":\"ms_live_...\"} or POST /v0/management/cpa-juice/accounts.",
+			HTTPStatus: http.StatusNotImplemented,
+		})
+	case pluginabi.MethodAuthLoginPoll:
+		return errorEnvelope(&pluginabi.Error{
+			Code:       pluginabi.ErrorCodeRequestScoped,
+			Message:    "Juice does not use interactive OAuth login for REST pooling; use API keys.",
+			HTTPStatus: http.StatusNotImplemented,
+		})
+	case pluginabi.MethodAuthRefresh:
+		return a.handleAuthRefresh(raw)
+
+	// ModelRegistrar / ModelProvider
+	case pluginabi.MethodModelRegister:
+		return okEnvelope(pluginapi.ModelRegistrationResponse{
+			Provider: juice.ProviderID,
+			Models:   staticJuiceModels(),
+		})
+	case pluginabi.MethodModelStatic:
+		return okEnvelope(pluginapi.ModelResponse{
+			Provider: juice.ProviderID,
+			Models:   staticJuiceModels(),
+		})
+	case pluginabi.MethodModelForAuth:
+		return a.handleModelsForAuth(raw)
+
+	// Scheduler
+	case pluginabi.MethodSchedulerPick:
+		return a.handleSchedulerPick(raw)
+
+	// ProviderExecutor
+	case pluginabi.MethodExecutorIdentifier:
+		return okEnvelope(map[string]string{"identifier": juice.ProviderID})
+	case pluginabi.MethodExecutorExecute:
+		return a.handleExecutorExecute(raw)
+	case pluginabi.MethodExecutorExecuteStream:
+		return a.handleExecutorExecuteStream(raw)
+	case pluginabi.MethodExecutorCountTokens:
+		return errorEnvelope(&pluginabi.Error{
+			Code:       pluginabi.ErrorCodeNotImplemented,
+			Message:    "juice does not support count_tokens",
+			HTTPStatus: http.StatusNotImplemented,
+		})
+
+	// QuotaProvider
+	case pluginabi.MethodQuotaIdentifier:
+		return okEnvelope(map[string]string{"identifier": juice.ProviderID})
+	case pluginabi.MethodQuotaDescribe:
+		return okEnvelope(pluginapi.QuotaDescribeResponse{
+			SupportedProviders: []string{juice.ProviderID},
+			DisplayName:        "Juice Credits",
+			SupportsReset:      true,
+		})
+	case pluginabi.MethodQuotaFetch:
+		return a.handleQuotaFetch(raw)
+	case pluginabi.MethodQuotaReset:
+		return a.handleQuotaReset(raw)
+
+	// ManagementAPI
+	case pluginabi.MethodManagementRegister:
+		return okEnvelope(struct {
+			Routes    []pluginapi.ManagementRoute `json:"routes"`
+			Resources []pluginapi.ResourceRoute   `json:"resources"`
+		}{
+			Routes: []pluginapi.ManagementRoute{
+				{Method: http.MethodGet, Path: "/cpa-juice/status"},
+				{Method: http.MethodPost, Path: "/cpa-juice/refresh"},
+				{Method: http.MethodPost, Path: "/cpa-juice/accounts"},
+			},
+			Resources: []pluginapi.ResourceRoute{
+				{
+					Path:        "/status",
+					Menu:        "CPA Juice",
+					Description: "Juice credit pool balance, designs left, and per-account status.",
+				},
+			},
+		})
+	case pluginabi.MethodManagementHandle:
+		return a.handleManagement(raw)
+
+	default:
+		return errorEnvelope(&pluginabi.Error{
+			Code:       "unsupported_method",
+			Message:    "unsupported plugin method: " + method,
+			HTTPStatus: http.StatusNotImplemented,
+		})
+	}
+}
+
+func validateJuiceProvider(provider string) error {
+	p := strings.TrimSpace(provider)
+	if p != "" && !strings.EqualFold(p, juice.ProviderID) {
+		return fmt.Errorf("credential provider %q is not handled by cpa-juice", p)
+	}
+	return nil
+}
+
+func (a *application) handleAuthParse(raw []byte) []byte {
+	var req pluginapi.AuthParseRequest
+	if err := json.Unmarshal(raw, &req); err != nil {
+		return errorEnvelope(&pluginabi.Error{
+			Code:       pluginabi.ErrorCodeRequestScoped,
+			Message:    "invalid auth.parse request",
+			HTTPStatus: http.StatusBadRequest,
+		})
+	}
+	a.recordHostSummary(req.Host)
+	if err := validateJuiceProvider(req.Provider); err != nil {
+		return okEnvelope(pluginapi.AuthParseResponse{Handled: false})
+	}
+	stored, matched, err := juice.ParseStoredAuth(req.RawJSON)
+	if !matched {
+		return okEnvelope(pluginapi.AuthParseResponse{Handled: false})
+	}
+	if err != nil {
+		return errorEnvelope(&pluginabi.Error{
+			Code:       pluginabi.ErrorCodeRequestScoped,
+			Message:    err.Error(),
+			HTTPStatus: http.StatusBadRequest,
+		})
+	}
+
+	label := stored.Label
+	if label == "" {
+		label = strings.TrimSuffix(req.FileName, ".json")
+	}
+	if label == "" {
+		label = juice.SanitizeKeyPrefix(stored.APIKey)
+	}
+	storageBytes, _ := json.Marshal(stored)
+
+	return okEnvelope(pluginapi.AuthParseResponse{
+		Handled: true,
+		Auth: pluginapi.AuthData{
+			Provider:    juice.ProviderID,
+			FileName:    req.FileName,
+			Label:       label,
+			ProxyURL:    stored.ProxyURL,
+			Disabled:    stored.Disabled,
+			StorageJSON: storageBytes,
+			Metadata: map[string]any{
+				"key_prefix": juice.SanitizeKeyPrefix(stored.APIKey),
+			},
+			Attributes: map[string]string{
+				"key_prefix": juice.SanitizeKeyPrefix(stored.APIKey),
+			},
+		},
+	})
+}
+
+func (a *application) handleAuthRefresh(raw []byte) []byte {
+	baseCtx, ok := a.beginWork()
+	if !ok {
+		return errorEnvelope(&pluginabi.Error{Code: "plugin_stopping", Message: "cpa-juice is stopping", HTTPStatus: http.StatusServiceUnavailable})
+	}
+	defer a.endWork()
+
+	if _, reason, operational := a.isOperational(); !operational {
+		return errorEnvelope(&pluginabi.Error{
+			Code:       pluginabi.ErrorCodeRequestScoped,
+			Message:    reason,
+			HTTPStatus: http.StatusServiceUnavailable,
+		})
+	}
+
+	var req pluginapi.AuthRefreshRequest
+	if err := json.Unmarshal(raw, &req); err != nil {
+		return errorEnvelope(&pluginabi.Error{
+			Code:       pluginabi.ErrorCodeRequestScoped,
+			Message:    "invalid auth.refresh request",
+			HTTPStatus: http.StatusBadRequest,
+		})
+	}
+	a.recordHostSummary(req.Host)
+	if err := validateJuiceProvider(req.AuthProvider); err != nil {
+		return errorEnvelope(&pluginabi.Error{
+			Code:       pluginabi.ErrorCodeRequestScoped,
+			Message:    err.Error(),
+			HTTPStatus: http.StatusBadRequest,
+		})
+	}
+	apiKey, proxyURL, err := juice.ExtractAPIKey(req.StorageJSON)
+	if err != nil {
+		return errorEnvelope(&pluginabi.Error{
+			Code:       pluginabi.ErrorCodeRequestScoped,
+			Message:    err.Error(),
+			HTTPStatus: http.StatusBadRequest,
+		})
+	}
+	fp := juice.KeyFingerprint(apiKey)
+	prefix := juice.SanitizeKeyPrefix(apiKey)
+	cfg, fence := a.tracker.BeginObservation(req.AuthID, fp, a.now())
+
+	client, err := a.newClient(cfg, proxyURL, req.Host.ProxyURL)
+	if err != nil {
+		return errorEnvelope(&pluginabi.Error{
+			Code:       pluginabi.ErrorCodeRequestScoped,
+			Message:    err.Error(),
+			HTTPStatus: http.StatusBadGateway,
+		})
+	}
+	ctx, cancel := context.WithTimeout(baseCtx, 20*time.Second)
+	defer cancel()
+
+	snap, err := client.GetAccount(ctx, apiKey)
+	if err != nil {
+		var apiErr *juice.APIError
+		if errors.As(err, &apiErr) {
+			a.tracker.RecordAPIError(req.AuthID, fp, apiErr, fence, a.now())
+		}
+		return errorEnvelope(juice.MapErrorToPluginError(err, cfg, false))
+	}
+	st := a.tracker.RecordAccount(req.AuthID, snap.Auth.Name, prefix, fp, snap, fence, a.now())
+	meta := map[string]any{
+		"key_prefix":    st.KeyPrefix,
+		"balance_usd":   st.BalanceUSD,
+		"available_usd": st.AvailableUSD,
+		"designs_left":  st.DesignsLeft,
+		"active_jobs":   st.ActiveJobs,
+		"enabled":       st.Enabled,
+	}
+	return okEnvelope(pluginapi.AuthRefreshResponse{
+		Auth: pluginapi.AuthData{
+			Provider:         juice.ProviderID,
+			ID:               req.AuthID,
+			StorageJSON:      req.StorageJSON,
+			Metadata:         meta,
+			Attributes:       req.Attributes,
+			NextRefreshAfter: a.now().Add(cfg.QuotaCacheTTL()),
+		},
+		NextRefreshAfter: a.now().Add(cfg.QuotaCacheTTL()),
+	})
+}
+
+func (a *application) handleModelsForAuth(raw []byte) []byte {
+	baseCtx, ok := a.beginWork()
+	if !ok {
+		return okEnvelope(pluginapi.ModelResponse{Provider: juice.ProviderID, Models: staticJuiceModels()})
+	}
+	defer a.endWork()
+
+	var req pluginapi.AuthModelRequest
+	if err := json.Unmarshal(raw, &req); err != nil {
+		return okEnvelope(pluginapi.ModelResponse{Provider: juice.ProviderID, Models: staticJuiceModels()})
+	}
+	a.recordHostSummary(req.Host)
+	if err := validateJuiceProvider(req.AuthProvider); err != nil {
+		return okEnvelope(pluginapi.ModelResponse{Provider: req.AuthProvider})
+	}
+	// Do not send credentials upstream when configuration is invalid or disabled.
+	if _, _, operational := a.isOperational(); !operational {
+		return okEnvelope(pluginapi.ModelResponse{
+			Provider: juice.ProviderID,
+			Models:   staticJuiceModels(),
+		})
+	}
+	if apiKey, proxyURL, err := juice.ExtractAPIKey(req.StorageJSON); err == nil {
+		fp := juice.KeyFingerprint(apiKey)
+		prefix := juice.SanitizeKeyPrefix(apiKey)
+		cfg, fence := a.tracker.BeginObservation(req.AuthID, fp, a.now())
+		if client, err := a.newClient(cfg, proxyURL, req.Host.ProxyURL); err == nil {
+			ctx, cancel := context.WithTimeout(baseCtx, 10*time.Second)
+			defer cancel()
+			if a.tracker.ShouldRefresh(req.AuthID, a.now()) {
+				if snap, err := client.GetAccount(ctx, apiKey); err == nil {
+					a.tracker.RecordAccount(req.AuthID, snap.Auth.Name, prefix, fp, snap, fence, a.now())
+				} else {
+					var apiErr *juice.APIError
+					if errors.As(err, &apiErr) {
+						a.tracker.RecordAPIError(req.AuthID, fp, apiErr, fence, a.now())
+					}
+				}
+			}
+			if list, err := client.GetModels(ctx, apiKey); err == nil && len(list) > 0 {
+				return okEnvelope(pluginapi.ModelResponse{
+					Provider: juice.ProviderID,
+					Models:   modelsFromAPI(list),
+				})
+			}
+		}
+	}
+	return okEnvelope(pluginapi.ModelResponse{
+		Provider: juice.ProviderID,
+		Models:   staticJuiceModels(),
+	})
+}
+
+func (a *application) handleSchedulerPick(raw []byte) []byte {
+	var req pluginapi.SchedulerPickRequest
+	if err := json.Unmarshal(raw, &req); err != nil {
+		return okEnvelope(pluginapi.SchedulerPickResponse{Handled: false})
+	}
+
+	var juiceCandidates []juice.Candidate
+	hasOtherProviders := false
+	for _, c := range req.Candidates {
+		if strings.EqualFold(strings.TrimSpace(c.Provider), juice.ProviderID) {
+			juiceCandidates = append(juiceCandidates, juice.Candidate{
+				AuthID:   c.ID,
+				Priority: c.Priority,
+				Status:   c.Status,
+			})
+		} else {
+			hasOtherProviders = true
+		}
+	}
+	if len(juiceCandidates) == 0 {
+		return okEnvelope(pluginapi.SchedulerPickResponse{Handled: false})
+	}
+
+	pick := a.tracker.PickCandidate(juiceCandidates, hasOtherProviders, a.now())
+	if pick.Reject {
+		status := pick.HTTPStatus
+		if status == 0 {
+			status = http.StatusServiceUnavailable
+		}
+		errType := "server_error"
+		if status == http.StatusTooManyRequests {
+			errType = "rate_limit_error"
+		}
+		// Return a valid JSON OpenAI error body so CPA's handler preserves our
+		// machine-readable code (e.g. "juice_pool_exhausted") verbatim.
+		jsonBody, _ := json.Marshal(map[string]any{
+			"error": map[string]any{
+				"message": pick.RejectReason,
+				"type":    errType,
+				"code":    pick.RejectCode,
+			},
+		})
+		return errorEnvelope(&pluginabi.Error{
+			Code:              pick.RejectCode,
+			Message:           string(jsonBody),
+			HTTPStatus:        status,
+			RetryAfterSeconds: pick.RetryAfterSeconds,
+		})
+	}
+	return okEnvelope(pluginapi.SchedulerPickResponse{
+		AuthID:            pick.AuthID,
+		Handled:           pick.Handled,
+		ExcludeCandidates: pick.ExcludeCandidates,
+	})
+}
+
+func (a *application) handleExecutorExecute(raw []byte) []byte {
+	baseCtx, ok := a.beginWork()
+	if !ok {
+		return errorEnvelope(&pluginabi.Error{
+			Code:       pluginabi.ErrorCodeRequestScoped,
+			Message:    "cpa-juice plugin is shutting down",
+			HTTPStatus: http.StatusServiceUnavailable,
+		})
+	}
+	defer a.endWork()
+
+	var req struct {
+		pluginapi.ExecutorRequest
+		HostCallbackID string `json:"host_callback_id,omitempty"`
+	}
+	if err := json.Unmarshal(raw, &req); err != nil {
+		return errorEnvelope(&pluginabi.Error{
+			Code:       pluginabi.ErrorCodeRequestScoped,
+			Message:    "invalid executor.execute request",
+			HTTPStatus: http.StatusBadRequest,
+		})
+	}
+	if err := validateJuiceProvider(req.AuthProvider); err != nil {
+		return errorEnvelope(&pluginabi.Error{
+			Code:       pluginabi.ErrorCodeRequestScoped,
+			Message:    err.Error(),
+			HTTPStatus: http.StatusBadRequest,
+		})
+	}
+
+	if _, reason, operational := a.isOperational(); !operational {
+		return errorEnvelope(&pluginabi.Error{
+			Code:       pluginabi.ErrorCodeRequestScoped,
+			Message:    reason,
+			HTTPStatus: http.StatusServiceUnavailable,
+		})
+	}
+
+	body := req.Payload
+	if len(body) == 0 {
+		body = req.OriginalRequest
+	}
+	params, err := juice.ParseChatRequest(body, req.Model)
+	if err != nil {
+		return errorEnvelope(&pluginabi.Error{
+			Code:       pluginabi.ErrorCodeRequestScoped,
+			Message:    err.Error(),
+			HTTPStatus: http.StatusBadRequest,
+		})
+	}
+
+	apiKey, proxyURL, err := juice.ExtractAPIKey(req.StorageJSON)
+	if err != nil {
+		return errorEnvelope(&pluginabi.Error{
+			Code:             pluginabi.ErrorCodeCredentialQuota,
+			Message:          err.Error(),
+			HTTPStatus:       http.StatusUnauthorized,
+			CredentialScoped: true,
+		})
+	}
+	fp := juice.KeyFingerprint(apiKey)
+	prefix := juice.SanitizeKeyPrefix(apiKey)
+	cfg, fence := a.tracker.BeginObservation(req.AuthID, fp, a.now())
+
+	client, err := a.newClient(cfg, proxyURL, "")
+	if err != nil {
+		return errorEnvelope(&pluginabi.Error{
+			Code:       pluginabi.ErrorCodeRequestScoped,
+			Message:    err.Error(),
+			HTTPStatus: http.StatusBadGateway,
+		})
+	}
+
+	resID := juice.NewIdempotencyKey()
+	if !a.tracker.TryReserve(req.AuthID, resID, a.now()) {
+		return errorEnvelope(&pluginabi.Error{
+			Code:              pluginabi.ErrorCodeTransientRateLimit,
+			Message:           "selected Juice account has no remaining unreserved capacity",
+			HTTPStatus:        http.StatusTooManyRequests,
+			RetryAfterSeconds: 2,
+		})
+	}
+	defer a.tracker.ReleaseReservation(req.AuthID, resID, a.now())
+
+	ctx, cancel := context.WithTimeout(baseCtx, cfg.MaxWait())
+	defer cancel()
+
+	if !a.isHostCallbackAlive(req.HostCallbackID) {
+		return errorEnvelope(&pluginabi.Error{
+			Code:       pluginabi.ErrorCodeConnectionLifecycle,
+			Message:    "request canceled",
+			HTTPStatus: 499,
+		})
+	}
+	stopWatcher := a.startDisconnectWatcher(ctx, cancel, req.HostCallbackID)
+	defer stopWatcher()
+
+	createReq := juice.CreateGenerationRequest{
+		Prompt: params.Prompt,
+		Model:  params.Model,
+		Seed:   params.Seed,
+		Images: params.Images,
+		Wait:   "none",
+	}
+
+	gen, err := client.CreateGeneration(ctx, apiKey, createReq, resID)
+	if err != nil {
+		var apiErr *juice.APIError
+		if errors.As(err, &apiErr) {
+			a.tracker.RecordAPIError(req.AuthID, fp, apiErr, fence, a.now())
+		}
+		return errorEnvelope(juice.MapErrorToPluginError(err, cfg, false))
+	}
+
+	a.tracker.MarkReservationAccepted(req.AuthID, resID, a.now())
+	defer a.refreshAccountAsync(cfg, fence, req.AuthID, apiKey, proxyURL, prefix, fp)
+
+	gen, err = client.WaitForGeneration(ctx, apiKey, gen, cfg.PollInterval(), cfg.MaxWait(), nil)
+	if err != nil {
+		return errorEnvelope(juice.MapErrorToPluginError(err, cfg, true))
+	}
+
+	html, err := client.GetGenerationHTML(ctx, apiKey, gen.ID)
+	if err != nil {
+		return errorEnvelope(juice.MapErrorToPluginError(err, cfg, true))
+	}
+
+	payload, err := juice.BuildChatCompletionResponse(gen, html, params.Model)
+	if err != nil {
+		return errorEnvelope(&pluginabi.Error{
+			Code:       pluginabi.ErrorCodeRequestScoped,
+			Message:    err.Error(),
+			HTTPStatus: http.StatusInternalServerError,
+		})
+	}
+
+	return okEnvelope(pluginapi.ExecutorResponse{
+		Payload: payload,
+		Headers: http.Header{
+			"Content-Type": {"application/json"},
+			"X-Juice-Gen":  {gen.ID},
+		},
+	})
+}
+
+func (a *application) handleExecutorExecuteStream(raw []byte) []byte {
+	baseCtx, ok := a.beginWork()
+	if !ok {
+		return errorEnvelope(&pluginabi.Error{
+			Code:       pluginabi.ErrorCodeRequestScoped,
+			Message:    "cpa-juice plugin is shutting down",
+			HTTPStatus: http.StatusServiceUnavailable,
+		})
+	}
+	defer a.endWork()
+
+	var req struct {
+		pluginapi.ExecutorRequest
+		StreamID       string `json:"stream_id,omitempty"`
+		HostCallbackID string `json:"host_callback_id,omitempty"`
+	}
+	if err := json.Unmarshal(raw, &req); err != nil {
+		return errorEnvelope(&pluginabi.Error{
+			Code:       pluginabi.ErrorCodeRequestScoped,
+			Message:    "invalid executor.execute_stream request",
+			HTTPStatus: http.StatusBadRequest,
+		})
+	}
+	if err := validateJuiceProvider(req.AuthProvider); err != nil {
+		return errorEnvelope(&pluginabi.Error{
+			Code:       pluginabi.ErrorCodeRequestScoped,
+			Message:    err.Error(),
+			HTTPStatus: http.StatusBadRequest,
+		})
+	}
+	if strings.TrimSpace(req.StreamID) == "" {
+		return errorEnvelope(&pluginabi.Error{
+			Code:       pluginabi.ErrorCodeRequestScoped,
+			Message:    "host did not supply stream_id",
+			HTTPStatus: http.StatusInternalServerError,
+		})
+	}
+
+	if _, reason, operational := a.isOperational(); !operational {
+		return errorEnvelope(&pluginabi.Error{
+			Code:       pluginabi.ErrorCodeRequestScoped,
+			Message:    reason,
+			HTTPStatus: http.StatusServiceUnavailable,
+		})
+	}
+
+	body := req.Payload
+	if len(body) == 0 {
+		body = req.OriginalRequest
+	}
+	params, err := juice.ParseChatRequest(body, req.Model)
+	if err != nil {
+		return errorEnvelope(&pluginabi.Error{
+			Code:       pluginabi.ErrorCodeRequestScoped,
+			Message:    err.Error(),
+			HTTPStatus: http.StatusBadRequest,
+		})
+	}
+
+	apiKey, proxyURL, err := juice.ExtractAPIKey(req.StorageJSON)
+	if err != nil {
+		return errorEnvelope(&pluginabi.Error{
+			Code:             pluginabi.ErrorCodeCredentialQuota,
+			Message:          err.Error(),
+			HTTPStatus:       http.StatusUnauthorized,
+			CredentialScoped: true,
+		})
+	}
+	fp := juice.KeyFingerprint(apiKey)
+	prefix := juice.SanitizeKeyPrefix(apiKey)
+	cfg, fence := a.tracker.BeginObservation(req.AuthID, fp, a.now())
+
+	client, err := a.newClient(cfg, proxyURL, "")
+	if err != nil {
+		return errorEnvelope(&pluginabi.Error{
+			Code:       pluginabi.ErrorCodeRequestScoped,
+			Message:    err.Error(),
+			HTTPStatus: http.StatusBadGateway,
+		})
+	}
+
+	resID := juice.NewIdempotencyKey()
+	if !a.tracker.TryReserve(req.AuthID, resID, a.now()) {
+		return errorEnvelope(&pluginabi.Error{
+			Code:              pluginabi.ErrorCodeTransientRateLimit,
+			Message:           "selected Juice account has no remaining unreserved capacity",
+			HTTPStatus:        http.StatusTooManyRequests,
+			RetryAfterSeconds: 2,
+		})
+	}
+	transferredReservation := false
+	defer func() {
+		if !transferredReservation {
+			a.tracker.ReleaseReservation(req.AuthID, resID, a.now())
+		}
+	}()
+
+	createCtx, createCancel := context.WithTimeout(baseCtx, 30*time.Second)
+	defer createCancel()
+	stopCreateWatcher := a.startDisconnectWatcher(createCtx, createCancel, req.HostCallbackID)
+	defer stopCreateWatcher()
+
+	createReq := juice.CreateGenerationRequest{
+		Prompt: params.Prompt,
+		Model:  params.Model,
+		Seed:   params.Seed,
+		Images: params.Images,
+		Wait:   "none",
+	}
+	gen, err := client.CreateGeneration(createCtx, apiKey, createReq, resID)
+	if err != nil {
+		var apiErr *juice.APIError
+		if errors.As(err, &apiErr) {
+			a.tracker.RecordAPIError(req.AuthID, fp, apiErr, fence, a.now())
+		}
+		return errorEnvelope(juice.MapErrorToPluginError(err, cfg, false))
+	}
+	a.tracker.MarkReservationAccepted(req.AuthID, resID, a.now())
+
+	workerCtx, workerOK := a.beginWork()
+	if !workerOK {
+		client.CancelBestEffort(apiKey, gen.ID)
+		return errorEnvelope(&pluginabi.Error{
+			Code:       pluginabi.ErrorCodeRequestScoped,
+			Message:    "cpa-juice plugin is shutting down",
+			HTTPStatus: http.StatusServiceUnavailable,
+		})
+	}
+	transferredReservation = true
+
+	streamID := req.StreamID
+	hostCallbackID := req.HostCallbackID
+	authID := req.AuthID
+	// Resolve stream model once before the first frame so every SSE frame reports
+	// one consistent model identifier.
+	streamModel := juice.EffectiveModel(gen, params.Model)
+	includeUsage := params.IncludeUsage
+	created := a.now().Unix()
+
+	go func() {
+		defer a.endWork()
+		defer func() {
+			if recover() != nil {
+				client.CancelBestEffort(apiKey, gen.ID)
+				a.closeStream(streamID, &pluginabi.Error{
+					Code:       pluginabi.ErrorCodeStreamTruncated,
+					Message:    "cpa-juice stream worker recovered from panic",
+					HTTPStatus: http.StatusInternalServerError,
+				})
+			}
+			a.tracker.ReleaseReservation(authID, resID, a.now())
+			a.refreshAccountAsync(cfg, fence, authID, apiKey, proxyURL, prefix, fp)
+		}()
+
+		streamCtx, cancel := context.WithTimeout(workerCtx, cfg.MaxWait())
+		defer cancel()
+		stopStreamWatcher := a.startDisconnectWatcher(streamCtx, cancel, hostCallbackID)
+		defer stopStreamWatcher()
+
+		truncatedErr := func(msg string) *pluginabi.Error {
+			return &pluginabi.Error{
+				Code:       pluginabi.ErrorCodeStreamTruncated,
+				Message:    msg,
+				HTTPStatus: http.StatusBadGateway,
+			}
+		}
+
+		if err := a.emitStreamBounded(streamCtx, streamID, juice.BuildStreamRoleChunk(gen.ID, streamModel, created, includeUsage)); err != nil {
+			cancel()
+			client.CancelBestEffort(apiKey, gen.ID)
+			a.closeStream(streamID, truncatedErr("stream closed before role frame"))
+			return
+		}
+
+		pollCount := 0
+		finalGen, err := client.WaitForGeneration(streamCtx, apiKey, gen, cfg.PollInterval(), cfg.MaxWait(), func() {
+			pollCount++
+			if pollCount%3 == 0 {
+				if emitErr := a.emitStreamBounded(streamCtx, streamID, juice.BuildStreamHeartbeatChunk(gen.ID, streamModel, created, includeUsage)); emitErr != nil {
+					cancel()
+				}
+			}
+		})
+		if err != nil {
+			detail := juice.MapErrorToPluginError(err, cfg, true)
+			if detail != nil {
+				detail.Code = pluginabi.ErrorCodeStreamTruncated
+			}
+			a.closeStream(streamID, detail)
+			return
+		}
+
+		html, err := client.GetGenerationHTML(streamCtx, apiKey, finalGen.ID)
+		if err != nil {
+			detail := juice.MapErrorToPluginError(err, cfg, true)
+			if detail != nil {
+				detail.Code = pluginabi.ErrorCodeStreamTruncated
+			}
+			a.closeStream(streamID, detail)
+			return
+		}
+
+		if err := a.emitStreamBounded(streamCtx, streamID, juice.BuildStreamContentChunk(finalGen.ID, streamModel, created, html, includeUsage)); err != nil {
+			a.closeStream(streamID, truncatedErr("failed to emit content frame"))
+			return
+		}
+		if err := a.emitStreamBounded(streamCtx, streamID, juice.BuildStreamFinishChunk(finalGen.ID, streamModel, created, finalGen, includeUsage)); err != nil {
+			a.closeStream(streamID, truncatedErr("failed to emit finish frame"))
+			return
+		}
+		if includeUsage {
+			if usageChunk := juice.BuildStreamUsageChunk(finalGen.ID, streamModel, created, finalGen.Usage); len(usageChunk) > 0 {
+				if err := a.emitStreamBounded(streamCtx, streamID, usageChunk); err != nil {
+					a.closeStream(streamID, truncatedErr("failed to emit usage frame"))
+					return
+				}
+			}
+		}
+		if err := a.emitStreamBounded(streamCtx, streamID, juice.BuildStreamDone()); err != nil {
+			a.closeStream(streamID, truncatedErr("failed to emit stream done frame"))
+			return
+		}
+		a.closeStream(streamID, nil)
+	}()
+
+	return okEnvelope(map[string]any{
+		"headers": http.Header{
+			"Content-Type":  {"text/event-stream"},
+			"Cache-Control": {"no-cache"},
+			"X-Juice-Gen":   {gen.ID},
+		},
+	})
+}
+
+func (a *application) handleQuotaFetch(raw []byte) []byte {
+	baseCtx, ok := a.beginWork()
+	if !ok {
+		return errorEnvelope(&pluginabi.Error{Code: "plugin_stopping", Message: "cpa-juice is stopping", HTTPStatus: http.StatusServiceUnavailable})
+	}
+	defer a.endWork()
+
+	if _, reason, operational := a.isOperational(); !operational {
+		return errorEnvelope(&pluginabi.Error{
+			Code:       pluginabi.ErrorCodeRequestScoped,
+			Message:    reason,
+			HTTPStatus: http.StatusServiceUnavailable,
+		})
+	}
+
+	var req pluginapi.QuotaFetchRequest
+	if err := json.Unmarshal(raw, &req); err != nil {
+		return errorEnvelope(&pluginabi.Error{
+			Code:       pluginabi.ErrorCodeRequestScoped,
+			Message:    "invalid quota.fetch request",
+			HTTPStatus: http.StatusBadRequest,
+		})
+	}
+	a.recordHostSummary(req.Host)
+	if err := validateJuiceProvider(req.Provider); err != nil {
+		return errorEnvelope(&pluginabi.Error{
+			Code:       pluginabi.ErrorCodeRequestScoped,
+			Message:    err.Error(),
+			HTTPStatus: http.StatusBadRequest,
+		})
+	}
+	apiKey, proxyURL, err := juice.ExtractAPIKey(req.StorageJSON)
+	if err != nil {
+		return errorEnvelope(&pluginabi.Error{
+			Code:       pluginabi.ErrorCodeRequestScoped,
+			Message:    err.Error(),
+			HTTPStatus: http.StatusBadRequest,
+		})
+	}
+	fp := juice.KeyFingerprint(apiKey)
+	prefix := juice.SanitizeKeyPrefix(apiKey)
+	cfg, fence := a.tracker.BeginObservation(req.AuthID, fp, a.now())
+
+	client, err := a.newClient(cfg, proxyURL, req.Host.ProxyURL)
+	if err != nil {
+		return errorEnvelope(&pluginabi.Error{
+			Code:       pluginabi.ErrorCodeRequestScoped,
+			Message:    err.Error(),
+			HTTPStatus: http.StatusBadGateway,
+		})
+	}
+
+	ctx, cancel := context.WithTimeout(baseCtx, 20*time.Second)
+	defer cancel()
+
+	snap, err := client.GetAccount(ctx, apiKey)
+	if err != nil {
+		var apiErr *juice.APIError
+		if errors.As(err, &apiErr) {
+			a.tracker.RecordAPIError(req.AuthID, fp, apiErr, fence, a.now())
+		}
+		return errorEnvelope(juice.MapErrorToPluginError(err, cfg, false))
+	}
+
+	st := a.tracker.RecordAccount(req.AuthID, snap.Auth.Name, prefix, fp, snap, fence, a.now())
+	return okEnvelope(buildQuotaResponse(st))
+}
+
+func (a *application) handleQuotaReset(raw []byte) []byte {
+	baseCtx, ok := a.beginWork()
+	if !ok {
+		return okEnvelope(pluginapi.QuotaResetResponse{Success: false, Message: "cpa-juice is stopping"})
+	}
+	defer a.endWork()
+
+	if _, reason, operational := a.isOperational(); !operational {
+		return okEnvelope(pluginapi.QuotaResetResponse{Success: false, Message: reason})
+	}
+
+	var req pluginapi.QuotaResetRequest
+	if err := json.Unmarshal(raw, &req); err != nil {
+		return errorEnvelope(&pluginabi.Error{
+			Code:       pluginabi.ErrorCodeRequestScoped,
+			Message:    "invalid quota.reset request",
+			HTTPStatus: http.StatusBadRequest,
+		})
+	}
+	a.recordHostSummary(req.Host)
+	if err := validateJuiceProvider(req.Provider); err != nil {
+		return errorEnvelope(&pluginabi.Error{
+			Code:       pluginabi.ErrorCodeRequestScoped,
+			Message:    err.Error(),
+			HTTPStatus: http.StatusBadRequest,
+		})
+	}
+	apiKey, proxyURL, err := juice.ExtractAPIKey(req.StorageJSON)
+	if err != nil {
+		return errorEnvelope(&pluginabi.Error{
+			Code:       pluginabi.ErrorCodeRequestScoped,
+			Message:    err.Error(),
+			HTTPStatus: http.StatusBadRequest,
+		})
+	}
+	fp := juice.KeyFingerprint(apiKey)
+	prefix := juice.SanitizeKeyPrefix(apiKey)
+	cfg, fence := a.tracker.BeginObservation(req.AuthID, fp, a.now())
+
+	client, err := a.newClient(cfg, proxyURL, req.Host.ProxyURL)
+	if err != nil {
+		return okEnvelope(pluginapi.QuotaResetResponse{Success: false, Message: err.Error()})
+	}
+	ctx, cancel := context.WithTimeout(baseCtx, 20*time.Second)
+	defer cancel()
+
+	snap, err := client.GetAccount(ctx, apiKey)
+	if err != nil {
+		var apiErr *juice.APIError
+		if errors.As(err, &apiErr) {
+			a.tracker.RecordAPIError(req.AuthID, fp, apiErr, fence, a.now())
+		}
+		return okEnvelope(pluginapi.QuotaResetResponse{Success: false, Message: juice.SanitizeMessage(err.Error())})
+	}
+	st := a.tracker.RecordAccount(req.AuthID, snap.Auth.Name, prefix, fp, snap, fence, a.now())
+	if st.State != juice.StateAvailable {
+		return okEnvelope(pluginapi.QuotaResetResponse{
+			Success: false,
+			Message: fmt.Sprintf("account still unavailable: $%.2f available (%d designs left, state=%s)", st.AvailableUSD, st.DesignsLeft, st.State),
+		})
+	}
+	if strings.TrimSpace(req.AuthIndex) != "" {
+		if err := a.host(pluginabi.MethodHostRoutingResetCooldown, pluginapi.HostRoutingResetCooldownRequest{
+			AuthIndex: req.AuthIndex,
+		}, nil); err != nil {
+			return okEnvelope(pluginapi.QuotaResetResponse{
+				Success: false,
+				Message: "refreshed balance, but failed to reset CPA cooldown: " + err.Error(),
+			})
+		}
+	}
+	return okEnvelope(pluginapi.QuotaResetResponse{
+		Success: true,
+		Message: fmt.Sprintf("refreshed and cleared cooldown: $%.2f available (%d designs left)", st.AvailableUSD, st.DesignsLeft),
+	})
+}
+
+func (a *application) handleManagement(raw []byte) []byte {
+	var req pluginapi.ManagementRequest
+	if err := json.Unmarshal(raw, &req); err != nil {
+		return mgmtJSON(http.StatusBadRequest, map[string]string{"error": "invalid request"})
+	}
+
+	switch {
+	case req.Method == http.MethodGet && req.Path == "/v0/resource/plugins/cpa-juice/status":
+		return mgmtResponse(http.StatusOK, "text/html; charset=utf-8", dashboardHTML)
+
+	case req.Method == http.MethodGet && req.Path == "/v0/management/cpa-juice/status":
+		return mgmtJSON(http.StatusOK, a.tracker.Summary(a.now()))
+
+	case req.Method == http.MethodPost && req.Path == "/v0/management/cpa-juice/refresh":
+		if _, reason, operational := a.isOperational(); !operational {
+			return mgmtJSON(http.StatusServiceUnavailable, map[string]string{"error": reason})
+		}
+		baseCtx, ok := a.beginWork()
+		if !ok {
+			return mgmtJSON(http.StatusServiceUnavailable, map[string]string{"error": "cpa-juice is stopping"})
+		}
+		defer a.endWork()
+		refreshed, errs := a.refreshAllAccounts(baseCtx)
+		return mgmtJSON(http.StatusOK, map[string]any{
+			"refreshed": refreshed,
+			"errors":    errs,
+			"pool":      a.tracker.Summary(a.now()),
+		})
+
+	case req.Method == http.MethodPost && req.Path == "/v0/management/cpa-juice/accounts":
+		if _, reason, operational := a.isOperational(); !operational {
+			return mgmtJSON(http.StatusServiceUnavailable, map[string]string{"error": reason})
+		}
+		baseCtx, ok := a.beginWork()
+		if !ok {
+			return mgmtJSON(http.StatusServiceUnavailable, map[string]string{"error": "cpa-juice is stopping"})
+		}
+		defer a.endWork()
+		return a.handleAddAccount(baseCtx, req.Body)
+
+	default:
+		return mgmtJSON(http.StatusNotFound, map[string]string{"error": "not found"})
+	}
+}
+
+func (a *application) handleAddAccount(baseCtx context.Context, body []byte) []byte {
+	a.addMu.Lock()
+	defer a.addMu.Unlock()
+
+	cfg, reason, operational := a.isOperational()
+	if !operational {
+		return mgmtJSON(http.StatusServiceUnavailable, map[string]string{"error": reason})
+	}
+
+	var input struct {
+		APIKey   string `json:"api_key"`
+		Label    string `json:"label,omitempty"`
+		ProxyURL string `json:"proxy_url,omitempty"`
+		Replace  bool   `json:"replace,omitempty"`
+	}
+	if err := json.Unmarshal(body, &input); err != nil {
+		return mgmtJSON(http.StatusBadRequest, map[string]string{"error": "invalid JSON body"})
+	}
+	apiKey, err := juice.ValidateAPIKey(input.APIKey)
+	if err != nil {
+		return mgmtJSON(http.StatusBadRequest, map[string]string{"error": err.Error()})
+	}
+	proxyURL, err := juice.ValidateProxyURL(input.ProxyURL)
+	if err != nil {
+		return mgmtJSON(http.StatusBadRequest, map[string]string{"error": err.Error()})
+	}
+
+	client, err := a.newClient(cfg, proxyURL, "")
+	if err != nil {
+		return mgmtJSON(http.StatusBadRequest, map[string]string{"error": err.Error()})
+	}
+	ctx, cancel := context.WithTimeout(baseCtx, 20*time.Second)
+	defer cancel()
+
+	snap, err := client.GetAccount(ctx, apiKey)
+	if err != nil {
+		return mgmtJSON(http.StatusBadRequest, map[string]string{"error": "failed to verify Juice API key: " + juice.SanitizeMessage(err.Error())})
+	}
+
+	label := strings.TrimSpace(input.Label)
+	if label == "" {
+		label = snap.Auth.Name
+	}
+	fileName := juice.AuthFileName(snap.Auth.ID, apiKey)
+	fp := juice.KeyFingerprint(apiKey)
+	prefix := juice.SanitizeKeyPrefix(apiKey)
+
+	var listResp struct {
+		Files []pluginapi.HostAuthFileEntry `json:"files"`
+	}
+	if err := a.host(pluginabi.MethodHostAuthList, struct{}{}, &listResp); err != nil {
+		return mgmtJSON(http.StatusServiceUnavailable, map[string]string{"error": "unable to inspect existing auth files: " + err.Error()})
+	}
+
+	_, authDir := a.getCachedHostInfo()
+	for _, f := range listResp.Files {
+		if authDir == "" && strings.TrimSpace(f.Path) != "" {
+			authDir = filepath.Dir(f.Path)
+		}
+		isJuice := strings.EqualFold(f.Provider, juice.ProviderID) || strings.EqualFold(f.Type, juice.ProviderID)
+		if isJuice {
+			var getResp pluginapi.HostAuthGetResponse
+			if err := a.host(pluginabi.MethodHostAuthGet, pluginapi.HostAuthGetRequest{AuthIndex: f.AuthIndex}, &getResp); err != nil {
+				return mgmtJSON(http.StatusServiceUnavailable, map[string]string{"error": "unable to read existing Juice auth file for duplicate check"})
+			}
+			if existingKey, _, err := juice.ExtractAPIKey(getResp.JSON); err == nil {
+				if juice.KeyFingerprint(existingKey) == fp {
+					authID := f.ID
+					if authID == "" {
+						authID = f.Name
+					}
+					_, fence := a.tracker.BeginObservation(authID, fp, a.now())
+					st := a.tracker.RecordAccount(authID, f.Label, prefix, fp, snap, fence, a.now())
+					return mgmtJSON(http.StatusOK, map[string]any{
+						"file":           f.Name,
+						"path":           f.Path,
+						"already_exists": true,
+						"account":        st,
+					})
+				}
+			}
+		}
+		if strings.EqualFold(f.Name, fileName) && !input.Replace {
+			return mgmtJSON(http.StatusConflict, map[string]string{
+				"error": fmt.Sprintf("auth file %s already exists; set replace=true to overwrite", fileName),
+			})
+		}
+	}
+
+	// Guard against unregistered files already on disk in CPA's auth-dir when replace is false.
+	if !input.Replace && authDir != "" {
+		candidatePath := filepath.Join(authDir, fileName)
+		if _, err := os.Lstat(candidatePath); err == nil {
+			return mgmtJSON(http.StatusConflict, map[string]string{
+				"error": fmt.Sprintf("unregistered file %s already exists on disk; set replace=true to overwrite", fileName),
+			})
+		}
+	}
+
+	stored := juice.StoredAuth{
+		Type:     juice.ProviderID,
+		APIKey:   apiKey,
+		Label:    label,
+		ProxyURL: proxyURL,
+	}
+	rawAuth, err := json.MarshalIndent(stored, "", "  ")
+	if err != nil {
+		return mgmtJSON(http.StatusInternalServerError, map[string]string{"error": "failed to encode auth file"})
+	}
+
+	// Bump inventory version before saving so any concurrent reconciler pass
+	// running on an older listing cannot prune this newly added account.
+	a.tracker.BumpInventoryVersion()
+
+	var saveResp pluginapi.HostAuthSaveResponse
+	if err := a.host(pluginabi.MethodHostAuthSave, pluginapi.HostAuthSaveRequest{
+		Name: fileName,
+		JSON: rawAuth,
+	}, &saveResp); err != nil {
+		return mgmtJSON(http.StatusBadGateway, map[string]string{"error": "failed to save auth file to CPA: " + err.Error()})
+	}
+
+	_, fence := a.tracker.BeginObservation(fileName, fp, a.now())
+	st := a.tracker.RecordAccount(fileName, label, prefix, fp, snap, fence, a.now())
+	return mgmtJSON(http.StatusCreated, map[string]any{
+		"file":    fileName,
+		"path":    saveResp.Path,
+		"account": st,
+	})
+}
+
+func (a *application) refreshAllAccounts(baseCtx context.Context) (int, []string) {
+	invVersion := a.tracker.InventoryVersion()
+	var listResp struct {
+		Files []pluginapi.HostAuthFileEntry `json:"files"`
+	}
+	if err := a.host(pluginabi.MethodHostAuthList, struct{}{}, &listResp); err != nil {
+		return 0, []string{"host auth list unavailable: " + err.Error()}
+	}
+
+	type target struct {
+		entry  pluginapi.HostAuthFileEntry
+		authID string
+	}
+	known := make(map[string]struct{})
+	var targets []target
+	for _, f := range listResp.Files {
+		if !strings.EqualFold(f.Provider, juice.ProviderID) && !strings.EqualFold(f.Type, juice.ProviderID) {
+			continue
+		}
+		if f.Disabled {
+			continue
+		}
+		authID := f.ID
+		if authID == "" {
+			authID = f.Name
+		}
+		known[authID] = struct{}{}
+		targets = append(targets, target{entry: f, authID: authID})
+	}
+
+	refreshed := 0
+	var errs []string
+	completedInventory := true
+
+	for _, t := range targets {
+		if baseCtx.Err() != nil {
+			completedInventory = false
+			break
+		}
+		obsCfg, preFence := a.tracker.BeginObservation(t.authID, "", a.now())
+		var getResp pluginapi.HostAuthGetResponse
+		if err := a.host(pluginabi.MethodHostAuthGet, pluginapi.HostAuthGetRequest{AuthIndex: t.entry.AuthIndex}, &getResp); err != nil {
+			a.tracker.MarkUnknown(t.authID, preFence)
+			errs = append(errs, fmt.Sprintf("%s: host auth read failed", t.authID))
+			continue
+		}
+		apiKey, proxyURL, err := juice.ExtractAPIKey(getResp.JSON)
+		if err != nil {
+			a.tracker.MarkUnknown(t.authID, preFence)
+			errs = append(errs, fmt.Sprintf("%s: %v", t.authID, err))
+			continue
+		}
+		fp := juice.KeyFingerprint(apiKey)
+		prefix := juice.SanitizeKeyPrefix(apiKey)
+		obsCfg, fence := a.tracker.BeginObservation(t.authID, fp, a.now())
+
+		client, err := a.newClient(obsCfg, proxyURL, "")
+		if err != nil {
+			errs = append(errs, fmt.Sprintf("%s: %v", t.authID, err))
+			continue
+		}
+		ctx, cancel := context.WithTimeout(baseCtx, 15*time.Second)
+		snap, err := client.GetAccount(ctx, apiKey)
+		cancel()
+		if err != nil {
+			var apiErr *juice.APIError
+			if errors.As(err, &apiErr) {
+				a.tracker.RecordAPIError(t.authID, fp, apiErr, fence, a.now())
+			}
+			errs = append(errs, fmt.Sprintf("%s: %s", t.authID, juice.SanitizeMessage(err.Error())))
+			continue
+		}
+		st := a.tracker.RecordAccount(t.authID, t.entry.Label, prefix, fp, snap, fence, a.now())
+		if st.State == juice.StateAvailable && strings.TrimSpace(t.entry.AuthIndex) != "" {
+			if err := a.host(pluginabi.MethodHostRoutingResetCooldown, pluginapi.HostRoutingResetCooldownRequest{
+				AuthIndex: t.entry.AuthIndex,
+			}, nil); err != nil {
+				errs = append(errs, fmt.Sprintf("%s: reset cooldown failed: %v", t.authID, err))
+			}
+		}
+		refreshed++
+	}
+	if completedInventory && baseCtx.Err() == nil {
+		a.tracker.Prune(known, invVersion)
+	}
+	return refreshed, errs
+}
+
+// refreshAccountAsync carries the original (cfg, fence) from the execution that
+// ran the job so a delayed post-job refresh can never call BeginObservation with
+// an old key and undo a key rotation or upstream URL change.
+func (a *application) refreshAccountAsync(cfg juice.Config, origFence juice.WriteFence, authID, apiKey, proxyURL, prefix, fp string) {
+	if authID == "" || apiKey == "" {
+		return
+	}
+	workerCtx, ok := a.beginWork()
+	if !ok {
+		return
+	}
+	// Preserve origFence.Epoch and origFence.CredVersion while capturing the
+	// post-job request start time.
+	fence := juice.WriteFence{
+		Epoch:       origFence.Epoch,
+		CredVersion: origFence.CredVersion,
+		StartedAt:   a.now(),
+	}
+	go func() {
+		defer a.endWork()
+		defer func() {
+			_ = recover()
+		}()
+		client, err := a.newClient(cfg, proxyURL, "")
+		if err != nil {
+			return
+		}
+		ctx, cancel := context.WithTimeout(workerCtx, 15*time.Second)
+		defer cancel()
+		snap, err := client.GetAccount(ctx, apiKey)
+		if err != nil {
+			var apiErr *juice.APIError
+			if errors.As(err, &apiErr) {
+				a.tracker.RecordAPIError(authID, fp, apiErr, fence, a.now())
+			}
+			return
+		}
+		a.tracker.RecordAccount(authID, snap.Auth.Name, prefix, fp, snap, fence, a.now())
+	}()
+}
+
+func (a *application) emitStreamBounded(ctx context.Context, streamID string, payload []byte) error {
+	done := make(chan error, 1)
+	go func() {
+		defer func() {
+			if recover() != nil {
+				done <- errors.New("stream emit panic")
+			}
+		}()
+		done <- a.host(pluginabi.MethodHostStreamEmit, map[string]any{
+			"stream_id": streamID,
+			"payload":   payload,
+		}, nil)
+	}()
+	timer := time.NewTimer(10 * time.Second)
+	defer timer.Stop()
+	select {
+	case err := <-done:
+		return err
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-timer.C:
+		return context.DeadlineExceeded
+	}
+}
+
+func (a *application) closeStream(streamID string, detail *pluginabi.Error) {
+	req := map[string]any{
+		"stream_id": streamID,
+	}
+	if detail != nil {
+		req["error"] = detail.Message
+		req["error_detail"] = detail
+	}
+	_ = a.host(pluginabi.MethodHostStreamClose, req, nil)
+}
+
+func buildQuotaResponse(st juice.AccountState) pluginapi.QuotaFetchResponse {
+	tier := "Pay-as-you-go"
+	if st.BillingExempt {
+		tier = "Billing Exempt"
+	} else if !st.Enabled {
+		tier = "Disabled"
+	} else if st.State == juice.StateExhausted {
+		tier = "Exhausted"
+	}
+
+	creditFraction := 0.0
+	if st.BillingExempt {
+		creditFraction = 1.0
+	} else if st.DesignsLeft > 0 {
+		creditFraction = math.Min(1.0, float64(st.DesignsLeft)/5.0)
+	}
+
+	concurrencyFraction := 1.0
+	concurrencyDesc := fmt.Sprintf("%d active jobs", st.ActiveJobs)
+	if st.MaxActiveJobs > 0 {
+		remaining := st.MaxActiveJobs - st.ActiveJobs
+		if remaining < 0 {
+			remaining = 0
+		}
+		concurrencyFraction = float64(remaining) / float64(st.MaxActiveJobs)
+		concurrencyDesc = fmt.Sprintf("%d / %d active jobs", st.ActiveJobs, st.MaxActiveJobs)
+	}
+
+	return pluginapi.QuotaFetchResponse{
+		Subscription: &pluginapi.QuotaSubscription{
+			Plan:     "Juice Platform",
+			TierName: tier,
+			TierID:   string(st.State),
+		},
+		Summary: []pluginapi.QuotaMetric{
+			{Key: "available_usd", Label: "Available", Value: st.AvailableUSD, Format: "currency", Currency: "USD"},
+			{Key: "balance_usd", Label: "Balance", Value: st.BalanceUSD, Format: "currency", Currency: "USD"},
+			{Key: "designs_left", Label: "Designs Left", Value: float64(st.DesignsLeft), Unit: "designs", Format: "number"},
+			{Key: "active_jobs", Label: "Active Jobs", Value: float64(st.ActiveJobs), Unit: "jobs", Format: "number"},
+		},
+		Groups: []pluginapi.QuotaGroup{
+			{
+				DisplayName: "Credits",
+				Buckets: []pluginapi.QuotaBucket{
+					{
+						Window:            "Balance",
+						RemainingFraction: creditFraction,
+						Description:       fmt.Sprintf("$%.2f available ($%.2f total, $%.2f held) — %d designs left", st.AvailableUSD, st.BalanceUSD, st.HeldUSD, st.DesignsLeft),
+					},
+				},
+			},
+			{
+				DisplayName: "Concurrency",
+				Buckets: []pluginapi.QuotaBucket{
+					{
+						Window:            "Active Jobs",
+						RemainingFraction: concurrencyFraction,
+						Description:       concurrencyDesc,
+					},
+				},
+			},
+		},
+	}
+}
+
+func staticJuiceModels() []pluginapi.ModelInfo {
+	return []pluginapi.ModelInfo{
+		{
+			ID:          juice.DefaultModelID,
+			Object:      "model",
+			OwnedBy:     "tryjuice",
+			Type:        juice.ProviderID,
+			DisplayName: "Juice 1",
+			Name:        juice.DefaultModelID,
+			Description: "TryJuice taste model for full-page HTML design generation.",
+		},
+		{
+			ID:          juice.LatestModelAlias,
+			Object:      "model",
+			OwnedBy:     "tryjuice",
+			Type:        juice.ProviderID,
+			DisplayName: "Juice Latest",
+			Name:        juice.LatestModelAlias,
+			Description: "Alias for the latest TryJuice design model.",
+		},
+	}
+}
+
+func modelsFromAPI(entries []juice.ModelEntry) []pluginapi.ModelInfo {
+	seen := make(map[string]struct{})
+	out := make([]pluginapi.ModelInfo, 0, len(entries)*2)
+	add := func(id, display string) {
+		id = strings.TrimSpace(id)
+		if id == "" {
+			return
+		}
+		if _, ok := seen[id]; ok {
+			return
+		}
+		seen[id] = struct{}{}
+		out = append(out, pluginapi.ModelInfo{
+			ID:          id,
+			Object:      "model",
+			OwnedBy:     "tryjuice",
+			Type:        juice.ProviderID,
+			DisplayName: display,
+			Name:        id,
+		})
+	}
+	for _, m := range entries {
+		name := m.Name
+		if name == "" {
+			name = m.ID
+		}
+		add(m.ID, name)
+		for _, alias := range m.Aliases {
+			add(alias, alias)
+		}
+	}
+	if len(out) == 0 {
+		return staticJuiceModels()
+	}
+	return out
+}
+
+func pluginRegistration() any {
+	fields := []pluginapi.ConfigField{
+		{Name: "enabled", Type: pluginapi.ConfigFieldTypeBoolean, Default: true, Description: "Enable or disable the Juice plugin."},
+		{Name: "base_url", Type: pluginapi.ConfigFieldTypeString, Default: juice.DefaultBaseURL, Description: "TryJuice API base URL (default https://api.tryjuice.ai)."},
+		{Name: "proxy_url", Type: pluginapi.ConfigFieldTypeString, Default: "", Description: "Optional plugin-level outbound proxy URL (overridden by per-auth or host proxy_url)."},
+		{Name: "routing_strategy", Type: pluginapi.ConfigFieldTypeEnum, Default: juice.DefaultRoutingStrategy, EnumValues: []string{"drain_lowest", "highest_balance", "round_robin"}, Description: "Account selection policy across pooled Juice keys."},
+		{Name: "poll_interval_seconds", Type: pluginapi.ConfigFieldTypeInteger, Default: juice.DefaultPollIntervalSeconds, Description: "Polling interval in seconds while waiting for a generation (1-30)."},
+		{Name: "wait_timeout_ms", Type: pluginapi.ConfigFieldTypeInteger, Default: juice.DefaultWaitTimeoutMs, Description: "Reserved for future create-wait tuning (1000-60000)."},
+		{Name: "max_wait_seconds", Type: pluginapi.ConfigFieldTypeInteger, Default: juice.DefaultMaxWaitSeconds, Description: "Maximum total wait time per generation in seconds (30-3600)."},
+		{Name: "quota_cache_seconds", Type: pluginapi.ConfigFieldTypeInteger, Default: juice.DefaultQuotaCacheSeconds, Description: "Background reconciliation and quota cache interval in seconds (5-3600)."},
+		{Name: "exhausted_cooldown_seconds", Type: pluginapi.ConfigFieldTypeInteger, Default: juice.DefaultExhaustedCooldownSeconds, Description: "Cooldown in seconds when an account has 0 designs left (30-86400)."},
+		{Name: "held_cooldown_seconds", Type: pluginapi.ConfigFieldTypeInteger, Default: juice.DefaultHeldCooldownSeconds, Description: "Cooldown in seconds when credits are temporarily held by in-flight jobs (5-600)."},
+	}
+	return struct {
+		SchemaVersion uint32             `json:"schema_version"`
+		Metadata      pluginapi.Metadata `json:"metadata"`
+		Capabilities  map[string]any     `json:"capabilities"`
+	}{
+		SchemaVersion: pluginabi.SchemaVersion,
+		Metadata: pluginapi.Metadata{
+			Name:             pluginName,
+			Version:          pluginVersion,
+			Author:           "NotRllyRn",
+			GitHubRepository: pluginRepo,
+			ConfigFields:     fields,
+		},
+		Capabilities: map[string]any{
+			"auth_provider":               true,
+			"model_registrar":             true,
+			"model_provider":              true,
+			"scheduler":                   true,
+			"scheduler_across_priorities": true,
+			"executor":                    true,
+			"executor_model_scope":        pluginapi.ExecutorModelScopeOAuth,
+			"executor_input_formats":      []string{string(translator.FormatOpenAI)},
+			"executor_output_formats":     []string{string(translator.FormatOpenAI)},
+			"quota_provider":              true,
+			"management_api":              true,
+		},
+	}
+}
+
+func okEnvelope(v any) []byte {
+	res, err := json.Marshal(v)
+	if err != nil {
+		return errorEnvelope(&pluginabi.Error{Code: "marshal_error", Message: err.Error(), HTTPStatus: 500})
+	}
+	b, _ := json.Marshal(pluginabi.Envelope{OK: true, Result: res})
+	return b
+}
+
+func errorEnvelope(e *pluginabi.Error) []byte {
+	if e == nil {
+		e = &pluginabi.Error{Code: "internal_error", Message: "unknown error", HTTPStatus: 500}
+	}
+	b, _ := json.Marshal(pluginabi.Envelope{OK: false, Error: e})
+	return b
+}
+
+func mgmtResponse(status int, contentType string, body []byte) []byte {
+	csp := "default-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'"
+	if strings.HasPrefix(contentType, "text/html") {
+		csp = dashboardCSP
+	}
+	return okEnvelope(pluginapi.ManagementResponse{
+		StatusCode: status,
+		Headers: http.Header{
+			"Content-Type":            {contentType},
+			"Cache-Control":           {"no-store"},
+			"X-Content-Type-Options":  {"nosniff"},
+			"Content-Security-Policy": {csp},
+			"Referrer-Policy":         {"no-referrer"},
+		},
+		Body: body,
+	})
+}
+
+func mgmtJSON(status int, v any) []byte {
+	b, _ := json.Marshal(v)
+	return mgmtResponse(status, "application/json", b)
+}
