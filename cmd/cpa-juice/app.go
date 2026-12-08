@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"sync"
 	"syscall"
@@ -521,6 +522,31 @@ func readRegularFileLimited(path string, maxBytes int64) ([]byte, error) {
 	return data, nil
 }
 
+func jsonBytesEqual(a, b []byte) bool {
+	var va, vb any
+	if err := json.Unmarshal(a, &va); err != nil {
+		return false
+	}
+	if err := json.Unmarshal(b, &vb); err != nil {
+		return false
+	}
+	return reflect.DeepEqual(va, vb)
+}
+
+// readAuthJSON safely reads a listed auth entry's JSON without blocking on FIFOs
+// when the entry has a local filesystem path, falling back to host.auth.get for
+// non-file stores (or mocks without Path).
+func (a *application) readAuthJSON(f pluginapi.HostAuthFileEntry) ([]byte, error) {
+	if p := strings.TrimSpace(f.Path); p != "" {
+		return readRegularFileLimited(p, 1<<20)
+	}
+	var getResp pluginapi.HostAuthGetResponse
+	if err := a.host(pluginabi.MethodHostAuthGet, pluginapi.HostAuthGetRequest{AuthIndex: f.AuthIndex}, &getResp); err != nil {
+		return nil, err
+	}
+	return getResp.JSON, nil
+}
+
 // resolveAuthFilePath returns the on-disk path for an auth record if known.
 func (a *application) resolveAuthFilePath(authID string, attrs map[string]string) string {
 	if attrs != nil {
@@ -620,26 +646,24 @@ func (a *application) handleAuthRefresh(raw []byte) []byte {
 			HTTPStatus: http.StatusConflict,
 		})
 	}
-	// Guard against on-disk key rotation or deletion before CPA's file watcher
-	// updates in-memory CredentialVersion: never return stale StorageJSON over a newer file.
+	// Guard against any on-disk edit, rotation, deletion, or unreadable/non-regular
+	// file before CPA's watcher updates in-memory state: fail closed so refresh
+	// never overwrites newer on-disk settings (e.g. excluded_models) or keys.
 	if authPath := a.resolveAuthFilePath(req.AuthID, req.Attributes); authPath != "" {
 		diskRaw, err := readRegularFileLimited(authPath, 1<<20)
 		if err != nil {
-			if os.IsNotExist(err) {
-				return errorEnvelope(&pluginabi.Error{
-					Code:       pluginabi.ErrorCodeRequestScoped,
-					Message:    "auth file was deleted on disk during refresh",
-					HTTPStatus: http.StatusConflict,
-				})
-			}
-		} else if diskKey, _, parseErr := juice.ExtractAPIKey(diskRaw); parseErr == nil {
-			if juice.KeyFingerprint(diskKey) != fp {
-				return errorEnvelope(&pluginabi.Error{
-					Code:       pluginabi.ErrorCodeRequestScoped,
-					Message:    "auth file was rotated on disk during refresh",
-					HTTPStatus: http.StatusConflict,
-				})
-			}
+			return errorEnvelope(&pluginabi.Error{
+				Code:       pluginabi.ErrorCodeRequestScoped,
+				Message:    "auth file on disk is unavailable or changed during refresh",
+				HTTPStatus: http.StatusConflict,
+			})
+		}
+		if !jsonBytesEqual(diskRaw, req.StorageJSON) {
+			return errorEnvelope(&pluginabi.Error{
+				Code:       pluginabi.ErrorCodeRequestScoped,
+				Message:    "auth file on disk changed during refresh",
+				HTTPStatus: http.StatusConflict,
+			})
 		}
 	}
 	// Clone req.Metadata first so CPA runtime fields (e.g. request_retry, prefix,
@@ -1537,7 +1561,7 @@ func (a *application) handleAddAccount(baseCtx context.Context, body []byte) []b
 		return mgmtJSON(http.StatusServiceUnavailable, map[string]string{"error": "unable to inspect existing auth files: " + err.Error()})
 	}
 
-	_, authDir := a.getCachedHostInfo()
+	_, cachedDir := a.getCachedHostInfo()
 	var liveAuthDir string
 	for _, f := range listResp.Files {
 		if liveAuthDir == "" && strings.TrimSpace(f.Path) != "" {
@@ -1545,11 +1569,11 @@ func (a *application) handleAddAccount(baseCtx context.Context, body []byte) []b
 		}
 		isJuice := strings.EqualFold(f.Provider, juice.ProviderID) || strings.EqualFold(f.Type, juice.ProviderID)
 		if isJuice {
-			var getResp pluginapi.HostAuthGetResponse
-			if err := a.host(pluginabi.MethodHostAuthGet, pluginapi.HostAuthGetRequest{AuthIndex: f.AuthIndex}, &getResp); err != nil {
+			rawJSON, err := a.readAuthJSON(f)
+			if err != nil {
 				return mgmtJSON(http.StatusServiceUnavailable, map[string]string{"error": "unable to read existing Juice auth file for duplicate check"})
 			}
-			if existingKey, _, err := juice.ExtractAPIKey(getResp.JSON); err == nil {
+			if existingKey, _, err := juice.ExtractAPIKey(rawJSON); err == nil {
 				if juice.KeyFingerprint(existingKey) == fp {
 					authID := f.ID
 					if authID == "" {
@@ -1581,7 +1605,13 @@ func (a *application) handleAddAccount(baseCtx context.Context, body []byte) []b
 		}
 	}
 
-	if liveAuthDir != "" {
+	if cachedDir != "" && liveAuthDir != "" && filepath.Clean(cachedDir) != filepath.Clean(liveAuthDir) {
+		return mgmtJSON(http.StatusConflict, map[string]string{
+			"error": "CPA auth directory transition in progress; retry",
+		})
+	}
+	authDir := cachedDir
+	if authDir == "" {
 		authDir = liveAuthDir
 	}
 	if authDir == "" {
@@ -1668,7 +1698,7 @@ func (a *application) handleAddAccount(baseCtx context.Context, body []byte) []b
 		a.mu.RUnlock()
 		return mgmtJSON(http.StatusConflict, map[string]string{"error": "plugin configuration changed while saving account; retry"})
 	}
-	if liveAuthDir == "" && a.cachedAuthDir != "" && filepath.Clean(a.cachedAuthDir) != filepath.Clean(authDir) {
+	if a.cachedAuthDir != "" && filepath.Clean(a.cachedAuthDir) != filepath.Clean(authDir) {
 		a.mu.RUnlock()
 		return mgmtJSON(http.StatusConflict, map[string]string{"error": "CPA auth directory changed while saving account; retry"})
 	}
@@ -1743,6 +1773,7 @@ func (a *application) handleAddAccount(baseCtx context.Context, body []byte) []b
 }
 
 func (a *application) refreshAllAccounts(baseCtx context.Context) (int, []string) {
+	listStartedAt := a.now()
 	invVersion, listSeq, savesActive := a.tracker.BeginInventorySnapshot()
 	var listResp struct {
 		Files []pluginapi.HostAuthFileEntry `json:"files"`
@@ -1786,13 +1817,13 @@ func (a *application) refreshAllAccounts(baseCtx context.Context) (int, []string
 			completedInventory = false
 			break
 		}
-		var getResp pluginapi.HostAuthGetResponse
-		if err := a.host(pluginabi.MethodHostAuthGet, pluginapi.HostAuthGetRequest{AuthIndex: t.entry.AuthIndex}, &getResp); err != nil {
+		rawJSON, err := a.readAuthJSON(t.entry)
+		if err != nil {
 			a.tracker.MarkUnknown(t.authID, preFence)
 			errs = append(errs, fmt.Sprintf("%s: host auth read failed", t.authID))
 			continue
 		}
-		apiKey, proxyURL, err := juice.ExtractAPIKey(getResp.JSON)
+		apiKey, proxyURL, err := juice.ExtractAPIKey(rawJSON)
 		if err != nil {
 			a.tracker.MarkUnknown(t.authID, preFence)
 			errs = append(errs, fmt.Sprintf("%s: %v", t.authID, err))
@@ -1825,7 +1856,7 @@ func (a *application) refreshAllAccounts(baseCtx context.Context) (int, []string
 		refreshed++
 	}
 	if completedInventory && !savesActive && baseCtx.Err() == nil {
-		a.tracker.Prune(known, invVersion, listSeq, a.now())
+		a.tracker.Prune(known, invVersion, listSeq, listStartedAt)
 	}
 	return refreshed, errs
 }
@@ -1897,11 +1928,11 @@ func (a *application) verifyCommittedKey(authID, fingerprint string) bool {
 		if id != authID {
 			continue
 		}
-		var getResp pluginapi.HostAuthGetResponse
-		if err := a.host(pluginabi.MethodHostAuthGet, pluginapi.HostAuthGetRequest{AuthIndex: f.AuthIndex}, &getResp); err != nil {
+		rawJSON, err := a.readAuthJSON(f)
+		if err != nil {
 			return false
 		}
-		k, _, err := juice.ExtractAPIKey(getResp.JSON)
+		k, _, err := juice.ExtractAPIKey(rawJSON)
 		if err != nil {
 			return false
 		}

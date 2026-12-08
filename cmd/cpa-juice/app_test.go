@@ -880,4 +880,59 @@ func TestRound11TombstoneFlagDiskRotationMetadataFIFOAndPendingPrune(t *testing.
 	if _, err := readRegularFileLimited(fifoPath, 1<<20); err == nil {
 		t.Fatal("expected readRegularFileLimited to reject FIFO")
 	}
+
+	// 5. Same-key disk edit (e.g. excluded_models changed) must cause auth.refresh to fail closed with 409!
+	if err := os.WriteFile(authPath, []byte(`{"type":"juice","api_key":"ms_live_ref_key_A_123456","excluded_models":["juice-latest"]}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	refEdit := callApp(t, a, pluginabi.MethodAuthRefresh, pluginapi.AuthRefreshRequest{
+		AuthID:       "ref.json",
+		AuthProvider: "juice",
+		StorageJSON:  []byte(`{"type":"juice","api_key":"ms_live_ref_key_A_123456"}`),
+		Attributes:   map[string]string{"path": authPath},
+	})
+	if refEdit.OK || refEdit.Error == nil || refEdit.Error.HTTPStatus != http.StatusConflict {
+		t.Fatalf("expected 409 when same-key auth file was edited on disk, got ok=%v err=%+v", refEdit.OK, refEdit.Error)
+	}
+
+	// 6. auth-dir transition (cachedDir != liveAuthDir from host.auth.list) must return 409 Conflict instead of writing to old dir.
+	oldDir := t.TempDir()
+	newDir := t.TempDir()
+	aTrans := newApplication(func(method string, payload any, dst any) error {
+		if method == pluginabi.MethodHostAuthList {
+			return json.Unmarshal([]byte(`{"files":[{"id":"other.json","name":"other.json","provider":"openai","path":"`+filepath.Join(oldDir, "other.json")+`"}]}`), dst)
+		}
+		return nil
+	})
+	defer aTrans.stop()
+	_ = callApp(t, aTrans, pluginabi.MethodPluginRegister, map[string]any{
+		"schema_version": pluginabi.SchemaVersion,
+		"config_yaml":    []byte("enabled: true\nbase_url: " + srv.URL + "\n"),
+	})
+	_ = callApp(t, aTrans, pluginabi.MethodModelStatic, pluginapi.StaticModelRequest{
+		Host: pluginapi.HostConfigSummary{AuthDir: newDir},
+	})
+	transEnv := callApp(t, aTrans, pluginabi.MethodManagementHandle, pluginapi.ManagementRequest{
+		Method: http.MethodPost,
+		Path:   "/v0/management/cpa-juice/accounts",
+		Body:   []byte(`{"api_key":"ms_live_trans_key_1234567"}`),
+	})
+	var mrTrans pluginapi.ManagementResponse
+	_ = json.Unmarshal(transEnv.Result, &mrTrans)
+	if mrTrans.StatusCode != http.StatusConflict {
+		t.Fatalf("expected 409 during auth-dir transition, got %d: %s", mrTrans.StatusCode, string(mrTrans.Body))
+	}
+
+	// 7. Listed FIFO path must fail readAuthJSON without calling host.auth.get.
+	var hostGetCalled atomic.Bool
+	aFIFO := newApplication(func(method string, payload any, dst any) error {
+		if method == pluginabi.MethodHostAuthGet {
+			hostGetCalled.Store(true)
+		}
+		return nil
+	})
+	defer aFIFO.stop()
+	if _, err := aFIFO.readAuthJSON(pluginapi.HostAuthFileEntry{Path: fifoPath, AuthIndex: "idx-fifo"}); err == nil || hostGetCalled.Load() {
+		t.Fatalf("expected FIFO path to be rejected locally without host.auth.get; err=%v called=%v", err, hostGetCalled.Load())
+	}
 }
