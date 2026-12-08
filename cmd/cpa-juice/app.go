@@ -237,17 +237,20 @@ func (a *application) runReconciler(ctx context.Context) {
 
 // resolveProxyURL applies one consistent proxy precedence for all Juice egress:
 //
-//	auth proxy_url > request host proxy_url > cached CPA host proxy_url > plugin config proxy_url > global CPA proxy-url > direct
-func (a *application) resolveProxyURL(cfg juice.Config, authProxy, reqHostProxy string) string {
+//	auth proxy_url > request host proxy_url (when supplied) > cached CPA host proxy_url (when no request host summary) > plugin config proxy_url > global CPA proxy-url > direct
+func (a *application) resolveProxyURL(cfg juice.Config, authProxy, reqHostProxy string, hasReqHost bool) string {
 	if p := strings.TrimSpace(authProxy); p != "" {
 		return p
 	}
-	if p := strings.TrimSpace(reqHostProxy); p != "" {
-		return p
-	}
-	cachedProxy, _ := a.getCachedHostInfo()
-	if p := strings.TrimSpace(cachedProxy); p != "" {
-		return p
+	if hasReqHost {
+		if p := strings.TrimSpace(reqHostProxy); p != "" {
+			return p
+		}
+	} else {
+		cachedProxy, _ := a.getCachedHostInfo()
+		if p := strings.TrimSpace(cachedProxy); p != "" {
+			return p
+		}
 	}
 	if p := strings.TrimSpace(cfg.ProxyURL); p != "" {
 		return p
@@ -255,8 +258,8 @@ func (a *application) resolveProxyURL(cfg juice.Config, authProxy, reqHostProxy 
 	return strings.TrimSpace(cfg.GlobalProxyURL)
 }
 
-func (a *application) newClient(cfg juice.Config, authProxy, reqHostProxy string) (*juice.Client, error) {
-	effectiveProxy := a.resolveProxyURL(cfg, authProxy, reqHostProxy)
+func (a *application) newClient(cfg juice.Config, authProxy, reqHostProxy string, hasReqHost bool) (*juice.Client, error) {
+	effectiveProxy := a.resolveProxyURL(cfg, authProxy, reqHostProxy, hasReqHost)
 	return juice.NewClientWithProxy(cfg.BaseURL, effectiveProxy)
 }
 
@@ -721,7 +724,7 @@ func (a *application) handleAuthRefresh(raw []byte) []byte {
 	}
 	_ = cfgGate
 
-	client, err := a.newClient(cfg, proxyURL, req.Host.ProxyURL)
+	client, err := a.newClient(cfg, proxyURL, req.Host.ProxyURL, true)
 	if err != nil {
 		return errorEnvelope(&pluginabi.Error{
 			Code:       pluginabi.ErrorCodeRequestScoped,
@@ -840,7 +843,7 @@ func (a *application) handleModelsForAuth(raw []byte) []byte {
 				rotated = true
 			}
 		}
-		if client, err := a.newClient(cfg, proxyURL, req.Host.ProxyURL); err == nil {
+		if client, err := a.newClient(cfg, proxyURL, req.Host.ProxyURL, true); err == nil {
 			ctx, cancel := context.WithTimeout(baseCtx, 10*time.Second)
 			defer cancel()
 			if matched && (rotated || a.tracker.ShouldRefresh(req.AuthID, a.now())) {
@@ -1029,7 +1032,7 @@ func (a *application) handleExecutorExecute(raw []byte) []byte {
 		}
 	}
 
-	effectiveProxy := a.resolveProxyURL(cfg, proxyURL, "")
+	effectiveProxy := a.resolveProxyURL(cfg, proxyURL, "", false)
 	client, err := juice.NewClientWithProxy(cfg.BaseURL, effectiveProxy)
 	if err != nil {
 		return errorEnvelope(&pluginabi.Error{
@@ -1244,7 +1247,7 @@ func (a *application) handleExecutorExecuteStream(raw []byte) []byte {
 		}
 	}
 
-	effectiveProxy := a.resolveProxyURL(cfg, proxyURL, "")
+	effectiveProxy := a.resolveProxyURL(cfg, proxyURL, "", false)
 	client, err := juice.NewClientWithProxy(cfg.BaseURL, effectiveProxy)
 	if err != nil {
 		return errorEnvelope(&pluginabi.Error{
@@ -1328,7 +1331,9 @@ func (a *application) handleExecutorExecuteStream(raw []byte) []byte {
 
 	workerCtx, workerOK := a.beginWork()
 	if !workerOK {
-		client.CancelBestEffort(apiKey, gen.ID)
+		if !client.CancelBestEffort(apiKey, gen.ID) {
+			a.tracker.MarkNeedsReconcile(req.AuthID, fence, a.now())
+		}
 		return errorEnvelope(&pluginabi.Error{
 			Code:       pluginabi.ErrorCodeRequestScoped,
 			Message:    "cpa-juice plugin is shutting down",
@@ -1348,7 +1353,9 @@ func (a *application) handleExecutorExecuteStream(raw []byte) []byte {
 		defer a.endWork()
 		defer func() {
 			if recover() != nil {
-				client.CancelBestEffort(apiKey, gen.ID)
+				if !client.CancelBestEffort(apiKey, gen.ID) {
+					a.tracker.MarkNeedsReconcile(authID, fence, a.now())
+				}
 				a.closeStream(streamID, &pluginabi.Error{
 					Code:       pluginabi.ErrorCodeStreamTruncated,
 					Message:    "cpa-juice stream worker recovered from panic",
@@ -1505,7 +1512,7 @@ func (a *application) handleQuotaFetch(raw []byte) []byte {
 		}
 	}
 
-	client, err := a.newClient(cfg, proxyURL, req.Host.ProxyURL)
+	client, err := a.newClient(cfg, proxyURL, req.Host.ProxyURL, true)
 	if err != nil {
 		return errorEnvelope(&pluginabi.Error{
 			Code:       pluginabi.ErrorCodeRequestScoped,
@@ -1581,7 +1588,7 @@ func (a *application) handleQuotaReset(raw []byte) []byte {
 		}
 	}
 
-	client, err := a.newClient(cfg, proxyURL, req.Host.ProxyURL)
+	client, err := a.newClient(cfg, proxyURL, req.Host.ProxyURL, true)
 	if err != nil {
 		return okEnvelope(pluginapi.QuotaResetResponse{Success: false, Message: err.Error()})
 	}
@@ -1689,7 +1696,7 @@ func (a *application) handleAddAccount(baseCtx context.Context, body []byte) []b
 		return mgmtJSON(http.StatusBadRequest, map[string]string{"error": err.Error()})
 	}
 
-	client, err := a.newClient(cfg, proxyURL, "")
+	client, err := a.newClient(cfg, proxyURL, "", false)
 	if err != nil {
 		return mgmtJSON(http.StatusBadRequest, map[string]string{"error": err.Error()})
 	}
@@ -2014,7 +2021,7 @@ func (a *application) refreshAllAccounts(baseCtx context.Context) (int, []string
 			continue
 		}
 
-		client, err := a.newClient(obsCfg, proxyURL, "")
+		client, err := a.newClient(obsCfg, proxyURL, "", false)
 		if err != nil {
 			errs = append(errs, fmt.Sprintf("%s: %v", t.authID, err))
 			continue

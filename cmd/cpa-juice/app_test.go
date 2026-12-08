@@ -1579,4 +1579,15 @@ func TestRound17PlaygroundSlotMidPostDebitDupNullLegacyProxyAndRollbackResume(t 
 	if !tr.TryReserve("reborn.json", "rNew", fNewV1, now.Add(3*time.Second)) {
 		t.Fatal("pre-prune MarkNeedsReconcile blocked recreated auth")
 	}
+
+	// 9. Round 25 regression: explicit empty req.Host.ProxyURL must NOT fall back to stale cachedHostProxy.
+	aProxy := newApplication(func(method string, payload any, dst any) error { return nil })
+	defer aProxy.stop()
+	aProxy.recordHostSummary(pluginapi.HostConfigSummary{ProxyURL: "http://127.0.0.1:8888"})
+	if got := aProxy.resolveProxyURL(juice.DefaultConfig(), "", "", true); got != "" {
+		t.Fatalf("explicit empty req.Host.ProxyURL fell back to stale cachedHostProxy: %q", got)
+	}
+	if got := aProxy.resolveProxyURL(juice.DefaultConfig(), "", "", false); got != "http://127.0.0.1:8888" {
+		t.Fatalf("call without req.Host should still use cachedHostProxy, got %q", got)
+	}
 }
