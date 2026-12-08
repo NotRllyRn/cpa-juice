@@ -863,24 +863,35 @@ func (c *Client) GetGenerationHTML(ctx context.Context, apiKey, id string) (stri
 	return "", lastErr
 }
 
-func (c *Client) CancelGeneration(ctx context.Context, apiKey, id string) error {
+func (c *Client) CancelGeneration(ctx context.Context, apiKey, id string) (Generation, error) {
 	if !generationIDPattern.MatchString(id) {
-		return fmt.Errorf("invalid generation id %q", id)
+		return Generation{}, fmt.Errorf("invalid generation id %q", id)
 	}
-	return c.doJSON(ctx, http.MethodPost, "/v1/generations/"+url.PathEscape(id)+"/cancel", apiKey, "", nil, nil)
+	var out Generation
+	err := c.doJSON(ctx, http.MethodPost, "/v1/generations/"+url.PathEscape(id)+"/cancel", apiKey, "", nil, &out)
+	return out, err
 }
 
 // CancelBestEffort attempts to cancel an in-flight generation and reports
-// whether Juice confirmed the job is no longer running (2xx, 404, or 409).
+// whether Juice confirmed the job is in a terminal state (2xx with matching
+// job ID and terminal status, or 404/409).
 func (c *Client) CancelBestEffort(apiKey, id string) bool {
 	if id == "" || apiKey == "" || !generationIDPattern.MatchString(id) {
 		return false
 	}
 	cancelCtx, cancel := context.WithTimeout(context.Background(), cancelHTTPTimeout)
 	defer cancel()
-	err := c.CancelGeneration(cancelCtx, apiKey, id)
+	gen, err := c.CancelGeneration(cancelCtx, apiKey, id)
 	if err == nil {
-		return true
+		if gen.ID != id {
+			return false
+		}
+		switch gen.Status {
+		case "canceled", "cancelled", "completed", "failed":
+			return true
+		default:
+			return false
+		}
 	}
 	var apiErr *APIError
 	if errors.As(err, &apiErr) && (apiErr.HTTPStatus == http.StatusNotFound || apiErr.HTTPStatus == http.StatusConflict) {
