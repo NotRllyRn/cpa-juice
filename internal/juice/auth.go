@@ -152,11 +152,17 @@ func ParseStoredAuth(raw []byte) (StoredAuth, bool, error) {
 	if err != nil {
 		return StoredAuth{}, true, err
 	}
-	rawProxy := strings.TrimSpace(auth.ProxyURL)
-	if _, hasCanonicalProxy := envelope["proxy_url"]; !hasCanonicalProxy && rawProxy == "" {
-		rawProxy = strings.TrimSpace(auth.LegacyProxyURL)
+	var rawProxy string
+	if rawVal, hasCanonicalProxy := envelope["proxy_url"]; hasCanonicalProxy {
+		if err := json.Unmarshal(rawVal, &rawProxy); err != nil {
+			return StoredAuth{}, true, fmt.Errorf("invalid proxy_url in juice auth JSON: %w", err)
+		}
+	} else if rawLegacy, hasLegacyProxy := envelope["proxy-url"]; hasLegacyProxy {
+		if err := json.Unmarshal(rawLegacy, &rawProxy); err != nil {
+			return StoredAuth{}, true, fmt.Errorf("invalid proxy-url in juice auth JSON: %w", err)
+		}
 	}
-	proxyURL, err := ValidateProxyURL(rawProxy)
+	proxyURL, err := ValidateProxyURL(strings.TrimSpace(rawProxy))
 	if err != nil {
 		return StoredAuth{}, true, err
 	}

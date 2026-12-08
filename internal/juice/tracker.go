@@ -510,6 +510,15 @@ func (t *Tracker) RecordAPIError(authID, fingerprint string, apiErr *APIError, f
 	if startedAt.IsZero() {
 		startedAt = now
 	}
+	// Preserve server-enforced 429 Retry-After cooldowns across concurrent mid-POST
+	// quota snapshots (still fenced by epoch, pruneSeq, credVersion, and fingerprint).
+	if apiErr.HTTPStatus == 429 && apiErr.WireCode == "TOO_MANY_REQUESTS" {
+		secs := clampRetryAfter(apiErr.RetryAfterSeconds, 15)
+		deadline := now.Add(time.Duration(secs) * time.Second)
+		if deadline.After(rec.serverCooldownUntil) {
+			rec.serverCooldownUntil = deadline
+		}
+	}
 	if !rec.watermark.IsZero() && startedAt.Before(rec.watermark) {
 		return
 	}
@@ -526,6 +535,7 @@ func (t *Tracker) RecordAPIError(authID, fingerprint string, apiErr *APIError, f
 		if apiErr.Details != nil {
 			if apiErr.Details.BalanceUSD != nil {
 				st.BalanceUSD = bal
+				st.LastCheckedAt = startedAt
 			}
 			if apiErr.Details.InFlightDesigns != nil {
 				st.InFlightDesigns = inFlight
@@ -666,13 +676,14 @@ func (t *Tracker) ReleaseReservation(authID, resID string, fence WriteFence, fin
 			rec.watermark = finishedAt
 		}
 		// Exact accounting across the 3 timing regimes relative to LastCheckedAt:
-		// 1. LastCheckedAt < entry.startedAt (or zero): snapshot predates create -> debit locally.
+		// 1. LastCheckedAt < entry.startedAt (or zero): snapshot predates create -> debit locally
+		//    (only when StateAvailable so a newer 402/401/403 balance or state is not double-debited).
 		// 2. entry.startedAt <= LastCheckedAt < entry.acceptedAt: snapshot overlapped create
 		//    (ambiguous whether Juice had already held/charged this job) -> do not double-debit,
-		//    and if StateAvailable mark StateUnknown so post-release refreshAccountAsync
-		//    reconciles the authoritative balance before admitting parallel work.
+		//    and if StateAvailable place in short StateHeld until post-release refreshAccountAsync
+		//    reconciles the authoritative balance (blocking premature admission).
 		// 3. LastCheckedAt >= entry.acceptedAt: snapshot postdates acceptance -> no local debit.
-		if rec.state.State != StateUnknown && !rec.state.BillingExempt {
+		if rec.state.State == StateAvailable && !rec.state.BillingExempt {
 			if rec.state.LastCheckedAt.IsZero() || rec.state.LastCheckedAt.Before(entry.startedAt) {
 				cost := rec.state.EstimatedPerDesignUSD
 				if cost <= 0 {
@@ -683,12 +694,13 @@ func (t *Tracker) ReleaseReservation(authID, resID string, fence WriteFence, fin
 				}
 				rec.state.AvailableUSD = roundCents(math.Max(0, rec.state.AvailableUSD-cost))
 				rec.state.BalanceUSD = roundCents(math.Max(0, rec.state.BalanceUSD-cost))
-				if rec.state.DesignsLeft <= 0 && rec.state.State == StateAvailable {
+				if rec.state.DesignsLeft <= 0 {
 					rec.state.State = StateExhausted
 					rec.state.CooldownUntil = finishedAt.Add(t.cfg.ExhaustedCooldown())
 				}
-			} else if rec.state.LastCheckedAt.Before(entry.acceptedAt) && rec.state.State == StateAvailable {
-				rec.state.State = StateUnknown
+			} else if rec.state.LastCheckedAt.Before(entry.acceptedAt) {
+				rec.state.State = StateHeld
+				rec.state.CooldownUntil = finishedAt.Add(t.cfg.HeldCooldown())
 				rec.state.LastCheckedAt = time.Time{}
 			}
 		}
@@ -783,6 +795,11 @@ func (t *Tracker) Prune(knownIDs map[string]struct{}, expectedInventoryVersion, 
 			continue
 		}
 		if !rec.pendingRegistrationUntil.IsZero() && now.Before(rec.pendingRegistrationUntil) {
+			continue
+		}
+		// Never prune an account that received a newer verified observation after
+		// this inventory listing started (e.g. recreated & refreshed after transient ENOENT).
+		if !rec.watermark.IsZero() && rec.watermark.After(now) {
 			continue
 		}
 		deleted = append(deleted, id)

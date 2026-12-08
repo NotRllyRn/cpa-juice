@@ -1369,8 +1369,8 @@ func TestRound17PlaygroundSlotMidPostDebitDupNullLegacyProxyAndRollbackResume(t 
 		t.Fatal("external Playground job hid local reservation and admitted 3rd job")
 	}
 
-	// 2. Overlapping mid-POST refresh (startedAt <= LastCheckedAt < acceptedAt) must mark StateUnknown
-	// on release instead of reopening stale available state OR double-debiting a completed job.
+	// 2. Overlapping mid-POST refresh (startedAt <= LastCheckedAt < acceptedAt) must mark StateHeld
+	// on release (blocking premature admission until async refresh finishes) without double-debiting.
 	_, f1, _ := tr.BeginObservation("one.json", "fp-1", now)
 	tr.RecordAccount("one.json", "one", "ms_live_1...", "fp-1", juice.AccountSnapshot{
 		Enabled: true, ActiveJobs: 0, Limits: juice.AccountLimits{MaxActiveJobs: &max2},
@@ -1386,11 +1386,14 @@ func TestRound17PlaygroundSlotMidPostDebitDupNullLegacyProxyAndRollbackResume(t 
 	}, fMid, now.Add(2*time.Second))
 	tr.MarkReservationAccepted("one.json", "r1", f1, now.Add(3*time.Second))
 	tr.ReleaseReservation("one.json", "r1", f1, now.Add(4*time.Second))
-	if st, _ := tr.Get("one.json", now.Add(4*time.Second)); st.State != juice.StateUnknown || st.DesignsLeft != 1 {
-		t.Fatalf("expected overlapping mid-POST release to mark StateUnknown without double-debit, got %+v", st)
+	if st, _ := tr.Get("one.json", now.Add(4*time.Second)); st.State != juice.StateHeld || st.DesignsLeft != 1 {
+		t.Fatalf("expected overlapping mid-POST release to mark StateHeld without double-debit, got %+v", st)
+	}
+	if tr.TryReserve("one.json", "r2", f1, now.Add(4*time.Second)) {
+		t.Fatal("overlap recovery admitted r2 before async reconciliation")
 	}
 
-	// 3. Exact duplicate api_key with null second value must be rejected, legacy proxy-url honored only when proxy_url absent.
+	// 3. Exact duplicate api_key with null second value must be rejected, exact proxy_url beats PROXY_URL & proxy-url.
 	if _, matched, err := juice.ParseStoredAuth([]byte(`{"type":"juice","api_key":"ms_live_real_key_1234567","api_key":null}`)); !matched || err == nil {
 		t.Fatalf("expected duplicate api_key+null to be rejected, got matched=%v err=%v", matched, err)
 	}
@@ -1398,9 +1401,33 @@ func TestRound17PlaygroundSlotMidPostDebitDupNullLegacyProxyAndRollbackResume(t 
 	if !matched || err != nil || parsed.ProxyURL != "direct" {
 		t.Fatalf("expected legacy proxy-url=direct to be honored when proxy_url absent, got matched=%v err=%v proxy=%q", matched, err, parsed.ProxyURL)
 	}
-	parsedCanon, matched, err := juice.ParseStoredAuth([]byte(`{"type":"juice","api_key":"ms_live_real_key_1234567","proxy_url":"","proxy-url":"http://127.0.0.1:8080"}`))
-	if !matched || err != nil || parsedCanon.ProxyURL != "" {
-		t.Fatalf("expected explicit empty proxy_url to win over legacy proxy-url, got matched=%v err=%v proxy=%q", matched, err, parsedCanon.ProxyURL)
+	parsedCanon, matched, err := juice.ParseStoredAuth([]byte(`{"type":"juice","api_key":"ms_live_real_key_1234567","proxy_url":"direct","PROXY_URL":"http://127.0.0.1:8080"}`))
+	if !matched || err != nil || parsedCanon.ProxyURL != "direct" {
+		t.Fatalf("expected exact proxy_url=direct to win over PROXY_URL, got matched=%v err=%v proxy=%q", matched, err, parsedCanon.ProxyURL)
+	}
+
+	// 4. Concurrent quota snapshot must NOT erase a 429 Retry-After cooldown, and Prune must NOT delete an account refreshed after listStartedAt.
+	_, f429, _ := tr.BeginObservation("rl.json", "fp-rl", now)
+	tr.RecordAccount("rl.json", "rl", "ms_live_rl...", "fp-rl", juice.AccountSnapshot{
+		Enabled: true, ActiveJobs: 0, Limits: juice.AccountLimits{MaxActiveJobs: &max2},
+		Credits: juice.AccountCredits{AvailableUSD: 3.0, BalanceUSD: 3.0, EstimatedPerDesignUSD: 0.6, DesignsLeft: 5},
+	}, f429, now)
+	_, fCreate, _ := tr.BeginObservation("rl.json", "fp-rl", now.Add(time.Second))
+	_, fMidSnap, _ := tr.BeginObservation("rl.json", "fp-rl", now.Add(2*time.Second))
+	tr.RecordAccount("rl.json", "rl", "ms_live_rl...", "fp-rl", juice.AccountSnapshot{
+		Enabled: true, ActiveJobs: 0, Limits: juice.AccountLimits{MaxActiveJobs: &max2},
+		Credits: juice.AccountCredits{AvailableUSD: 3.0, BalanceUSD: 3.0, EstimatedPerDesignUSD: 0.6, DesignsLeft: 5},
+	}, fMidSnap, now.Add(2*time.Second))
+	// 429 arrives for create started at t+1s (before mid snapshot at t+2s).
+	tr.RecordAPIError("rl.json", "fp-rl", &juice.APIError{HTTPStatus: 429, Code: "TOO_MANY_REQUESTS", WireCode: "TOO_MANY_REQUESTS", RetryAfterSeconds: 30}, fCreate, now.Add(3*time.Second))
+	if st, _ := tr.Get("rl.json", now.Add(3*time.Second)); st.State != juice.StateConcurrencyLimited {
+		t.Fatalf("mid-POST quota snapshot erased 429 cooldown: %+v", st)
+	}
+	invR, seqR, _ := tr.BeginInventorySnapshot()
+	// Account watermark is at t+2s; listing started at t+1s -> Prune must NOT delete rl.json!
+	tr.Prune(map[string]struct{}{}, invR, seqR, now.Add(time.Second))
+	if _, exists := tr.Get("rl.json", now.Add(3*time.Second)); !exists {
+		t.Fatal("Prune deleted account that received newer observation after listStartedAt")
 	}
 
 	// 4. Quiesce followed by reconfigure rollback with invalid YAML must clear stopping and keep plugin operational.
