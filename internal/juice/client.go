@@ -630,7 +630,10 @@ func (c *Client) CreateGenerationWithCheck(ctx context.Context, apiKey string, r
 			select {
 			case <-ctx.Done():
 				timer.Stop()
-				return Generation{}, &AmbiguousCreateError{Cause: ctx.Err()}
+				if ambiguous {
+					return Generation{}, &AmbiguousCreateError{Cause: ctx.Err()}
+				}
+				return Generation{}, ctx.Err()
 			case <-timer.C:
 			}
 		}
@@ -662,6 +665,12 @@ func (c *Client) CreateGenerationWithCheck(ctx context.Context, apiKey string, r
 			attemptCtx, cancelAttempt = context.WithCancel(ctx)
 			trace := &httptrace.ClientTrace{
 				GetConn: func(string) {
+					if err := canAttempt(); err != nil {
+						guardErr.CompareAndSwap(nil, &err)
+						cancelAttempt()
+					}
+				},
+				GotConn: func(httptrace.GotConnInfo) {
 					if err := canAttempt(); err != nil {
 						guardErr.CompareAndSwap(nil, &err)
 						cancelAttempt()
@@ -720,7 +729,9 @@ func (c *Client) CreateGenerationWithCheck(ctx context.Context, apiKey string, r
 			return Generation{}, err
 		}
 		if isRetryableCreateError(err) {
-			ambiguous = true
+			if wroteBody.Load() {
+				ambiguous = true
+			}
 			continue
 		}
 		if ambiguous {
@@ -728,7 +739,10 @@ func (c *Client) CreateGenerationWithCheck(ctx context.Context, apiKey string, r
 		}
 		return Generation{}, err
 	}
-	return Generation{}, &AmbiguousCreateError{Cause: lastErr}
+	if ambiguous {
+		return Generation{}, &AmbiguousCreateError{Cause: lastErr}
+	}
+	return Generation{}, lastErr
 }
 
 func isRetryableCreateError(err error) bool {

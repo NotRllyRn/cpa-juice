@@ -41,6 +41,7 @@ type application struct {
 	cachedHostProxy     string
 	cachedAuthDir       string
 	awaitingHostSummary bool
+	hostSummaryGen      uint64
 	stopping            bool
 	reconcilerActive bool
 	reconcilerWake   chan struct{}
@@ -117,7 +118,14 @@ func (a *application) recordHostSummary(host pluginapi.HostConfigSummary) {
 		a.cachedAuthDir = authDir
 	}
 	a.awaitingHostSummary = false
+	a.hostSummaryGen++
 	a.mu.Unlock()
+}
+
+func (a *application) hostSummaryGeneration() uint64 {
+	a.mu.RLock()
+	defer a.mu.RUnlock()
+	return a.hostSummaryGen
 }
 
 func (a *application) isAwaitingHostSummary() bool {
@@ -170,6 +178,7 @@ func (a *application) configure(raw []byte, reconfigure bool) {
 	a.cachedAuthDir = ""
 	a.cachedHostProxy = ""
 	a.awaitingHostSummary = true
+	a.hostSummaryGen++
 
 	if parseErr != nil {
 		a.configErr = parseErr.Error()
@@ -1766,13 +1775,16 @@ func (a *application) handleQuotaFetch(raw []byte) []byte {
 	// Defer AdoptVerifiedKey until after GetAccount + post-check so a mid-fetch
 	// disable or delete never leaves a provisional record in pool totals.
 	cfg, fence, matched, exists := a.tracker.PeekObservationWithExists(req.AuthID, fp, a.now())
-	status := a.inspectCommittedKey(req.AuthID, fp)
+	status, liveProxy := a.inspectCommittedKeyWithProxy(req.AuthID, fp)
 	if status == committedAuthKeyMismatch || status == committedAuthDisabledMismatch {
 		return errorEnvelope(&pluginabi.Error{
 			Code:       pluginabi.ErrorCodeRequestScoped,
 			Message:    "quota fetch superseded by configuration or credential change; retry",
 			HTTPStatus: http.StatusConflict,
 		})
+	}
+	if status == committedAuthActive || status == committedAuthDisabled {
+		proxyURL = liveProxy
 	}
 	var (
 		trackInPool bool
@@ -1868,6 +1880,13 @@ func (a *application) handleQuotaFetch(raw []byte) []byte {
 	}
 
 	if !trackInPool {
+		if fence.Epoch != 0 && fence.Epoch != a.tracker.Epoch() {
+			return errorEnvelope(&pluginabi.Error{
+				Code:       pluginabi.ErrorCodeRequestScoped,
+				Message:    "quota fetch superseded by configuration or credential change; retry",
+				HTTPStatus: http.StatusConflict,
+			})
+		}
 		return okEnvelope(buildQuotaResponse(juice.BuildAccountState(req.AuthID, "", prefix, &snap, cfg, a.now())))
 	}
 	st, accepted := a.tracker.RecordAccount(req.AuthID, "", prefix, fp, snap, fence, a.now())
@@ -1922,7 +1941,7 @@ func (a *application) handleQuotaReset(raw []byte) []byte {
 	fp := juice.KeyFingerprint(apiKey)
 	prefix := juice.SanitizeKeyPrefix(apiKey)
 	cfg, fence, matched, exists := a.tracker.PeekObservationWithExists(req.AuthID, fp, a.now())
-	status := a.inspectCommittedKey(req.AuthID, fp)
+	status, liveProxy := a.inspectCommittedKeyWithProxy(req.AuthID, fp)
 	if status == committedAuthDisabled {
 		return okEnvelope(pluginapi.QuotaResetResponse{
 			Success: false,
@@ -1934,6 +1953,9 @@ func (a *application) handleQuotaReset(raw []byte) []byte {
 			Success: false,
 			Message: "refresh was superseded by newer account state; retry",
 		})
+	}
+	if status == committedAuthActive {
+		proxyURL = liveProxy
 	}
 	needsAdopt := false
 	wasPending := false
@@ -2114,6 +2136,9 @@ func (a *application) handleAddAccount(baseCtx context.Context, body []byte) []b
 	}
 
 	label := strings.TrimSpace(input.Label)
+	if len(label) > 256 {
+		return mgmtJSON(http.StatusBadRequest, map[string]string{"error": "label must be 256 bytes or fewer"})
+	}
 	if label == "" {
 		label = snap.Auth.Name
 	}
@@ -2377,6 +2402,7 @@ func (a *application) refreshAllAccounts(baseCtx context.Context) (int, []string
 	if awaiting {
 		return 0, []string{"CPA host configuration refresh in progress; retry"}
 	}
+	listHostGen := a.hostSummaryGeneration()
 	listStartedAt := a.now()
 	invVersion, listSeq, savesActive := a.tracker.BeginInventorySnapshot()
 	var listResp struct {
@@ -2466,14 +2492,14 @@ func (a *application) refreshAllAccounts(baseCtx context.Context) (int, []string
 			continue
 		}
 		prefix := juice.SanitizeKeyPrefix(apiKey)
-		obsCfg, fence, adopted := a.tracker.AdoptKeyWithFence(t.authID, fp, preFence, a.now())
-		if !adopted || !obsCfg.Enabled {
-			continue
-		}
 		curCfg, curEpoch, curHostProxy, awaiting, _, okOp := a.operationalHostSnapshot()
-		if !okOp || awaiting || curEpoch != listEpoch || curCfg.BaseURL != listCfg.BaseURL || (fence.Epoch != 0 && fence.Epoch != curEpoch) || curCfg.BaseURL != obsCfg.BaseURL {
+		if !okOp || awaiting || curEpoch != listEpoch || curCfg.BaseURL != listCfg.BaseURL || a.hostSummaryGeneration() != listHostGen {
 			completedInventory = false
 			break
+		}
+		obsCfg, fence, adopted := a.tracker.AdoptKeyWithFence(t.authID, fp, preFence, a.now())
+		if !adopted || !obsCfg.Enabled || (fence.Epoch != 0 && fence.Epoch != curEpoch) || curCfg.BaseURL != obsCfg.BaseURL {
+			continue
 		}
 
 		client, err := a.newClient(curCfg, proxyURL, curHostProxy, true)
