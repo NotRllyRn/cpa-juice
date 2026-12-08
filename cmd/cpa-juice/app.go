@@ -510,6 +510,13 @@ func (a *application) handleAuthParse(raw []byte) []byte {
 	if err := validateJuiceProvider(req.Provider); err != nil {
 		return okEnvelope(pluginapi.AuthParseResponse{Handled: false})
 	}
+	if len(req.RawJSON) > 1<<20 {
+		return errorEnvelope(&pluginabi.Error{
+			Code:       pluginabi.ErrorCodeRequestScoped,
+			Message:    "Juice auth file exceeds 1 MiB limit",
+			HTTPStatus: http.StatusBadRequest,
+		})
+	}
 	stored, matched, err := juice.ParseStoredAuth(req.RawJSON)
 	if !matched {
 		return okEnvelope(pluginapi.AuthParseResponse{Handled: false})
@@ -2185,6 +2192,9 @@ func (a *application) handleAddAccount(baseCtx context.Context, body []byte) []b
 		if isJuice {
 			rawJSON, err := a.readAuthJSON(f)
 			if err != nil {
+				if strings.Contains(err.Error(), "exceeds") {
+					continue
+				}
 				return mgmtJSON(http.StatusServiceUnavailable, map[string]string{"error": "unable to read existing Juice auth file for duplicate check"})
 			}
 			if parsed, isJuiceFile, err := juice.ParseStoredAuth(rawJSON); err == nil && isJuiceFile {
@@ -2570,6 +2580,10 @@ func (a *application) refreshAllAccounts(baseCtx context.Context) (int, []string
 				continue
 			}
 		}
+		if a.isAwaitingHostSummary() || a.hostSummaryGeneration() != listHostGen || a.tracker.Epoch() != listEpoch {
+			completedInventory = false
+			break
+		}
 		if err != nil {
 			var apiErr *juice.APIError
 			if errors.As(err, &apiErr) {
@@ -2594,25 +2608,49 @@ func (a *application) refreshAllAccounts(baseCtx context.Context) (int, []string
 }
 
 func (a *application) findExistingProxyForKey(fp string) string {
-	if fp == "" || a.host == nil {
+	if fp == "" {
 		return ""
 	}
-	var listResp struct {
-		Files []pluginapi.HostAuthFileEntry `json:"files"`
-	}
-	if err := a.host(pluginabi.MethodHostAuthList, struct{}{}, &listResp); err != nil {
-		return ""
-	}
-	for _, f := range listResp.Files {
-		if !strings.EqualFold(f.Provider, juice.ProviderID) && !strings.EqualFold(f.Type, juice.ProviderID) {
-			continue
+	if a.host != nil {
+		var listResp struct {
+			Files []pluginapi.HostAuthFileEntry `json:"files"`
 		}
-		rawJSON, err := a.readAuthJSON(f)
-		if err != nil {
-			continue
+		if err := a.host(pluginabi.MethodHostAuthList, struct{}{}, &listResp); err == nil {
+			for _, f := range listResp.Files {
+				if !strings.EqualFold(f.Provider, juice.ProviderID) && !strings.EqualFold(f.Type, juice.ProviderID) {
+					continue
+				}
+				rawJSON, err := a.readAuthJSON(f)
+				if err != nil {
+					continue
+				}
+				if parsed, isJuiceFile, err := juice.ParseStoredAuth(rawJSON); err == nil && isJuiceFile && juice.KeyFingerprint(parsed.APIKey) == fp {
+					if p := strings.TrimSpace(parsed.ProxyURL); p != "" {
+						return p
+					}
+				}
+			}
 		}
-		if parsed, isJuiceFile, err := juice.ParseStoredAuth(rawJSON); err == nil && isJuiceFile && juice.KeyFingerprint(parsed.APIKey) == fp {
-			return strings.TrimSpace(parsed.ProxyURL)
+	}
+	// Also check unregistered auth files on disk in cachedAuthDir so immediate
+	// duplicate retries before CPA watcher ingestion still use the saved proxy.
+	_, cachedDir := a.getCachedHostInfo()
+	if normDir := normalizeDirPath(cachedDir); normDir != "" {
+		if entries, err := os.ReadDir(normDir); err == nil {
+			for _, e := range entries {
+				if e.IsDir() || !strings.HasSuffix(strings.ToLower(e.Name()), ".json") {
+					continue
+				}
+				rawJSON, err := readRegularFileLimited(filepath.Join(normDir, e.Name()), 1<<20)
+				if err != nil {
+					continue
+				}
+				if parsed, isJuiceFile, err := juice.ParseStoredAuth(rawJSON); err == nil && isJuiceFile && juice.KeyFingerprint(parsed.APIKey) == fp {
+					if p := strings.TrimSpace(parsed.ProxyURL); p != "" {
+						return p
+					}
+				}
+			}
 		}
 	}
 	return ""
@@ -2704,6 +2742,8 @@ func (a *application) inspectCommittedKeyWithProxy(authID, fingerprint string) (
 	if err := a.host(pluginabi.MethodHostAuthList, struct{}{}, &listResp); err != nil {
 		return committedAuthUnreadable, ""
 	}
+	_, cachedAuthDir := a.getCachedHostInfo()
+	normAuthDir := normalizeDirPath(cachedAuthDir)
 	for _, f := range listResp.Files {
 		if !strings.EqualFold(f.Provider, juice.ProviderID) && !strings.EqualFold(f.Type, juice.ProviderID) {
 			continue
@@ -2714,6 +2754,10 @@ func (a *application) inspectCommittedKeyWithProxy(authID, fingerprint string) (
 		}
 		if id != authID {
 			continue
+		}
+		if p := strings.TrimSpace(f.Path); p != "" && normAuthDir != "" && !isPathWithinDir(p, normAuthDir) {
+			// Listed credential belongs to a retired auth-dir after reload.
+			return committedAuthNotFound, ""
 		}
 		rawJSON, err := a.readAuthJSON(f)
 		if err != nil {

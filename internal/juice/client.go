@@ -642,16 +642,9 @@ func (c *Client) CreateGenerationWithCheck(ctx context.Context, apiKey string, r
 		var guardErr atomic.Pointer[error]
 		var wroteBody atomic.Bool
 		bodyGuard := func() error {
-			if canAttempt != nil {
-				if g := guardErr.Load(); g != nil {
-					return *g
-				}
-				if err := canAttempt(); err != nil {
-					guardErr.CompareAndSwap(nil, &err)
-					cancelAttempt()
-					return err
-				}
-			}
+			// Guard enforcement runs strictly BEFORE headers via GetConn + GotConn
+			// (which closes info.Conn synchronously); bodyGuard only records that
+			// Go reached body serialization for ambiguity accounting.
 			wroteBody.Store(true)
 			return nil
 		}
