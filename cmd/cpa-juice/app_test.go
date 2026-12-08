@@ -2022,4 +2022,84 @@ func TestRound17PlaygroundSlotMidPostDebitDupNullLegacyProxyAndRollbackResume(t 
 	if qDisSwap.OK {
 		t.Fatal("quota.fetch on initially disabled key A returned A's balance after key was swapped to B")
 	}
+
+	// Round 34 regressions:
+	// 1. Forced auth.refresh on a disabled credential must NOT add its balance to pool totals.
+	refDis := callApp(t, aDis, pluginabi.MethodAuthRefresh, pluginapi.AuthRefreshRequest{
+		AuthID:       "dis.json",
+		AuthProvider: "juice",
+		StorageJSON:  []byte(`{"type":"juice","api_key":"ms_live_disabled_key_12345"}`),
+	})
+	if !refDis.OK {
+		t.Fatalf("expected auth.refresh on disabled credential to return ephemeral metadata: %+v", refDis.Error)
+	}
+	if sum := aDis.tracker.Summary(time.Now()); sum.TotalAccounts != 0 {
+		t.Fatalf("forced auth.refresh added disabled wallet to pool totals: %+v", sum)
+	}
+
+	// 2. Pre-prune delayed 429 must remain fenced even after the prunedPending wallet is re-enabled.
+	trR34 := juice.NewTracker(juice.DefaultConfig())
+	t34 := time.Now()
+	_, f34Pre, _ := trR34.BeginObservation("r34.json", "fp-34", t34)
+	trR34.RecordAccount("r34.json", "r34", "ms_live_34", "fp-34", juice.AccountSnapshot{
+		Enabled: true,
+		Credits: juice.AccountCredits{AvailableUSD: 3, BalanceUSD: 3, EstimatedPerDesignUSD: 0.6, DesignsLeft: 5},
+	}, f34Pre, t34)
+	if !trR34.TryReserve("r34.json", "j34", f34Pre, t34.Add(time.Second)) {
+		t.Fatal("expected TryReserve to succeed")
+	}
+	ep34, ls34, _ := trR34.BeginInventorySnapshot()
+	trR34.Prune(map[string]struct{}{}, ep34, ls34, t34.Add(2*time.Second))
+	_, f34Re, _ := trR34.PeekObservation("r34.json", "fp-34", t34.Add(3*time.Second))
+	if _, ok := trR34.RecordAccount("r34.json", "r34", "ms_live_34", "fp-34", juice.AccountSnapshot{
+		Enabled: true,
+		Credits: juice.AccountCredits{AvailableUSD: 3, BalanceUSD: 3, EstimatedPerDesignUSD: 0.6, DesignsLeft: 5},
+	}, f34Re, t34.Add(3*time.Second)); !ok {
+		t.Fatal("expected re-enabled RecordAccount to succeed")
+	}
+	// Delayed pre-prune 429 arrives after re-enable: must be fenced by bornAtPruneSeq!
+	trR34.RecordAPIError("r34.json", "fp-34", &juice.APIError{HTTPStatus: 429, WireCode: "RATE_LIMITED", RetryAfterSeconds: 60}, f34Pre, t34.Add(4*time.Second))
+	if st, ok := trR34.Get("r34.json", t34.Add(4*time.Second)); !ok || st.State != juice.StateAvailable {
+		t.Fatalf("delayed pre-prune 429 put re-enabled wallet on cooldown: ok=%v st=%+v", ok, st)
+	}
+
+	// 3. Registered key within 15s pendingRegistration grace deleted mid-GetAccount must return 409 on quota.fetch.
+	var deletedAfterPre atomic.Bool
+	srvDelGrace := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		deletedAfterPre.Store(true)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"jsonrpc":"2.0","id":1,"result":{"structuredContent":{"auth":{"type":"api_key","id":"k_dg","name":"dg","prefix":"ms_live_dg"},"enabled":true,"active_jobs":0,"limits":{"max_active_jobs":12},"credits":{"available_usd":3,"balance_usd":3,"held_usd":0,"in_flight_designs":0,"estimated_per_design_usd":0.6,"designs_left":5,"billing_exempt":false}}}}`))
+	}))
+	defer srvDelGrace.Close()
+	aDelGrace := newApplication(func(method string, payload any, dst any) error {
+		switch method {
+		case pluginabi.MethodHostAuthList:
+			if deletedAfterPre.Load() {
+				return json.Unmarshal([]byte(`{"files":[]}`), dst)
+			}
+			return json.Unmarshal([]byte(`{"files":[{"id":"dg.json","name":"dg.json","provider":"juice","type":"juice","disabled":false}]}`), dst)
+		case pluginabi.MethodHostAuthGet:
+			return json.Unmarshal([]byte(`{"json":{"type":"juice","api_key":"ms_live_del_grace_123456"}}`), dst)
+		}
+		return nil
+	})
+	defer aDelGrace.stop()
+	_ = callApp(t, aDelGrace, pluginabi.MethodPluginRegister, map[string]any{
+		"schema_version": pluginabi.SchemaVersion,
+		"config_yaml":    []byte("enabled: true\nbase_url: " + srvDelGrace.URL + "\n"),
+	})
+	_, fDG, _ := aDelGrace.tracker.BeginObservation("dg.json", juice.KeyFingerprint("ms_live_del_grace_123456"), time.Now())
+	aDelGrace.tracker.RecordAccount("dg.json", "dg", "ms_live_dg", juice.KeyFingerprint("ms_live_del_grace_123456"), juice.AccountSnapshot{
+		Enabled: true,
+		Credits: juice.AccountCredits{AvailableUSD: 3, BalanceUSD: 3, EstimatedPerDesignUSD: 0.6, DesignsLeft: 5},
+	}, fDG, time.Now())
+	aDelGrace.tracker.MarkPendingRegistration("dg.json", time.Now().Add(15*time.Second))
+	qDG := callApp(t, aDelGrace, pluginabi.MethodQuotaFetch, pluginapi.QuotaFetchRequest{
+		AuthID:      "dg.json",
+		Provider:    "juice",
+		StorageJSON: []byte(`{"type":"juice","api_key":"ms_live_del_grace_123456"}`),
+	})
+	if qDG.OK {
+		t.Fatal("quota.fetch returned deleted credential's balance during stale registration grace")
+	}
 }

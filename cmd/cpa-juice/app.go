@@ -742,14 +742,16 @@ func (a *application) handleAuthRefresh(raw []byte) []byte {
 	cfg, fence, matched := a.tracker.PeekObservation(req.AuthID, fp, a.now())
 	needsAdopt := false
 	if !matched {
-		if !a.verifyCommittedKey(req.AuthID, fp) {
+		preStatus := a.inspectCommittedKey(req.AuthID, fp)
+		if preStatus == committedAuthActive {
+			needsAdopt = true
+		} else if preStatus != committedAuthDisabled {
 			return errorEnvelope(&pluginabi.Error{
 				Code:       pluginabi.ErrorCodeRequestScoped,
 				Message:    "auth refresh superseded by newer or deleted credential",
 				HTTPStatus: http.StatusConflict,
 			})
 		}
-		needsAdopt = true
 	}
 	_ = cfgGate
 
@@ -775,7 +777,16 @@ func (a *application) handleAuthRefresh(raw []byte) []byte {
 			HTTPStatus: http.StatusConflict,
 		})
 	}
-	if needsAdopt {
+	postStatus := a.inspectCommittedKey(req.AuthID, fp)
+	if postStatus == committedAuthDisabledMismatch || postStatus == committedAuthKeyMismatch {
+		return errorEnvelope(&pluginabi.Error{
+			Code:       pluginabi.ErrorCodeRequestScoped,
+			Message:    "auth refresh superseded by newer or deleted credential",
+			HTTPStatus: http.StatusConflict,
+		})
+	}
+	trackInPool := postStatus != committedAuthDisabled
+	if trackInPool && needsAdopt {
 		obsStartedAt := fence.StartedAt
 		adoptedCfg, adoptedFence, adopted := a.tracker.AdoptVerifiedKey(req.AuthID, fp, fence, a.now())
 		if !adopted {
@@ -791,18 +802,24 @@ func (a *application) handleAuthRefresh(raw []byte) []byte {
 	}
 	if err != nil {
 		var apiErr *juice.APIError
-		if errors.As(err, &apiErr) {
+		if trackInPool && errors.As(err, &apiErr) {
 			a.tracker.RecordAPIError(req.AuthID, fp, apiErr, fence, a.now())
 		}
 		return errorEnvelope(juice.MapErrorToPluginError(err, cfg, false))
 	}
-	st, accepted := a.tracker.RecordAccount(req.AuthID, "", prefix, fp, snap, fence, a.now())
-	if !accepted && !a.tracker.IsCurrentKey(req.AuthID, fp, fence.Epoch) {
-		return errorEnvelope(&pluginabi.Error{
-			Code:       pluginabi.ErrorCodeRequestScoped,
-			Message:    "auth refresh superseded by newer or deleted credential",
-			HTTPStatus: http.StatusConflict,
-		})
+	var st juice.AccountState
+	if !trackInPool {
+		st = juice.BuildAccountState(req.AuthID, "", prefix, &snap, cfg, a.now())
+	} else {
+		var accepted bool
+		st, accepted = a.tracker.RecordAccount(req.AuthID, "", prefix, fp, snap, fence, a.now())
+		if !accepted && !a.tracker.IsCurrentKey(req.AuthID, fp, fence.Epoch) {
+			return errorEnvelope(&pluginabi.Error{
+				Code:       pluginabi.ErrorCodeRequestScoped,
+				Message:    "auth refresh superseded by newer or deleted credential",
+				HTTPStatus: http.StatusConflict,
+			})
+		}
 	}
 	// Clone req.Metadata first so CPA runtime fields (e.g. request_retry, prefix,
 	// excluded_models) are preserved across CPA's three-way metadata merge.
@@ -1565,6 +1582,7 @@ func (a *application) handleQuotaFetch(raw []byte) []byte {
 	var (
 		trackInPool bool
 		needsAdopt  bool
+		wasPending  bool
 	)
 	if status == committedAuthDisabled {
 		// Disabled CPA credential (whether untracked, tracked pre-reconciliation,
@@ -1581,12 +1599,16 @@ func (a *application) handleQuotaFetch(raw []byte) []byte {
 		trackInPool = true
 		needsAdopt = true
 	} else {
-		if a.host != nil && status != committedAuthActive && !a.tracker.IsPendingRegistration(req.AuthID, a.now()) {
-			return errorEnvelope(&pluginabi.Error{
-				Code:       pluginabi.ErrorCodeRequestScoped,
-				Message:    "quota fetch superseded by configuration or credential change; retry",
-				HTTPStatus: http.StatusConflict,
-			})
+		if a.host != nil && status != committedAuthActive {
+			if status == committedAuthNotFound && a.tracker.IsPendingRegistration(req.AuthID, a.now()) {
+				wasPending = true
+			} else {
+				return errorEnvelope(&pluginabi.Error{
+					Code:       pluginabi.ErrorCodeRequestScoped,
+					Message:    "quota fetch superseded by configuration or credential change; retry",
+					HTTPStatus: http.StatusConflict,
+				})
+			}
 		}
 		trackInPool = true
 	}
@@ -1618,7 +1640,7 @@ func (a *application) handleQuotaFetch(raw []byte) []byte {
 		}
 		if postStatus == committedAuthDisabled {
 			trackInPool = false
-		} else if postStatus != committedAuthActive && !(postStatus == committedAuthNotFound && a.tracker.IsPendingRegistration(req.AuthID, a.now())) {
+		} else if postStatus != committedAuthActive && !(wasPending && postStatus == committedAuthNotFound && a.tracker.IsPendingRegistration(req.AuthID, a.now())) {
 			return errorEnvelope(&pluginabi.Error{
 				Code:       pluginabi.ErrorCodeRequestScoped,
 				Message:    "quota fetch superseded by configuration or credential change; retry",
@@ -1715,6 +1737,7 @@ func (a *application) handleQuotaReset(raw []byte) []byte {
 		})
 	}
 	needsAdopt := false
+	wasPending := false
 	if !matched || !exists {
 		if a.host != nil && status != committedAuthActive {
 			return okEnvelope(pluginapi.QuotaResetResponse{
@@ -1723,11 +1746,15 @@ func (a *application) handleQuotaReset(raw []byte) []byte {
 			})
 		}
 		needsAdopt = true
-	} else if a.host != nil && status != committedAuthActive && !a.tracker.IsPendingRegistration(req.AuthID, a.now()) {
-		return okEnvelope(pluginapi.QuotaResetResponse{
-			Success: false,
-			Message: "refresh was superseded by newer account state; retry",
-		})
+	} else if a.host != nil && status != committedAuthActive {
+		if status == committedAuthNotFound && a.tracker.IsPendingRegistration(req.AuthID, a.now()) {
+			wasPending = true
+		} else {
+			return okEnvelope(pluginapi.QuotaResetResponse{
+				Success: false,
+				Message: "refresh was superseded by newer account state; retry",
+			})
+		}
 	}
 
 	client, err := a.newClient(cfg, proxyURL, req.Host.ProxyURL, true)
@@ -1745,7 +1772,7 @@ func (a *application) handleQuotaReset(raw []byte) []byte {
 			Message: "credential is disabled in CPA",
 		})
 	}
-	if a.host != nil && postStatus != committedAuthActive && !(postStatus == committedAuthNotFound && a.tracker.IsPendingRegistration(req.AuthID, a.now())) {
+	if a.host != nil && postStatus != committedAuthActive && !(wasPending && postStatus == committedAuthNotFound && a.tracker.IsPendingRegistration(req.AuthID, a.now())) {
 		return okEnvelope(pluginapi.QuotaResetResponse{
 			Success: false,
 			Message: "refresh was superseded by newer account state; retry",
@@ -2174,7 +2201,8 @@ func (a *application) refreshAllAccounts(baseCtx context.Context) (int, []string
 			if os.IsNotExist(err) {
 				delete(known, t.authID)
 			} else {
-				a.tracker.MarkUnknown(t.authID, preFence)
+				// Preserve cached quota/state on transient read/inode-change errors
+				// so a concurrent atomic file rewrite cannot wipe an exhausted wallet.
 				errs = append(errs, fmt.Sprintf("%s: host auth read failed", t.authID))
 			}
 			continue
@@ -2331,9 +2359,6 @@ func (a *application) inspectCommittedKey(authID, fingerprint string) committedA
 		}
 		rawJSON, err := a.readAuthJSON(f)
 		if err != nil {
-			if f.Disabled {
-				return committedAuthDisabled
-			}
 			if os.IsNotExist(err) {
 				return committedAuthNotFound
 			}
