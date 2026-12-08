@@ -2337,19 +2337,19 @@ func TestRound17PlaygroundSlotMidPostDebitDupNullLegacyProxyAndRollbackResume(t 
 	// 3. CreateGenerationWithCheck must stop before retry POST when credential becomes disabled after 503,
 	//    and return AmbiguousCreateError because attempt 0 already reached Juice.
 	var retryPosts atomic.Int32
+	var disabledOnRetry atomic.Bool
 	srvRetry := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		retryPosts.Add(1)
+		disabledOnRetry.Store(true)
 		w.WriteHeader(http.StatusServiceUnavailable)
 		_, _ = w.Write([]byte(`{"error":{"code":"UNAVAILABLE","message":"temporary"}}`))
 	}))
 	defer srvRetry.Close()
 	clRetry := juice.NewClient(srvRetry.URL, nil)
-	var disabledOnRetry atomic.Bool
 	_, retryErr := clRetry.CreateGenerationWithCheck(context.Background(), "ms_live_retry_dis_123456", juice.CreateGenerationRequest{Prompt: "hi"}, "idem-r38", func() error {
 		if disabledOnRetry.Load() {
 			return &juice.APIError{HTTPStatus: http.StatusTooManyRequests, Code: "CREDENTIAL_INACTIVE", Message: "disabled"}
 		}
-		disabledOnRetry.Store(true)
 		return nil
 	})
 	var ambRetry *juice.AmbiguousCreateError
@@ -2396,6 +2396,35 @@ func TestRound17PlaygroundSlotMidPostDebitDupNullLegacyProxyAndRollbackResume(t 
 	_ = json.Unmarshal(dupDiskOnly.Result, &mrDiskOnly)
 	if mrDiskOnly.StatusCode != http.StatusOK || !strings.Contains(string(mrDiskOnly.Body), `"disabled":true`) {
 		t.Fatalf("disk-only disabled duplicate did not report disabled:true: %d %s", mrDiskOnly.StatusCode, string(mrDiskOnly.Body))
+	}
+
+	// Round 40 regressions:
+	// 1. RemoveIfUnknown removes provisional unverified record after pre-POST rejection.
+	trRem := juice.NewTracker(juice.DefaultConfig())
+	_, fRem, _ := trRem.BeginObservation("phantom.json", "fp-ph", time.Now())
+	trRem.RemoveIfUnknown("phantom.json", fRem)
+	if sum := trRem.Summary(time.Now()); sum.TotalAccounts != 0 {
+		t.Fatalf("RemoveIfUnknown left phantom account: %+v", sum)
+	}
+	// 2. Background probes (refreshAllAccounts & model.for_auth) must NOT call Juice for disk-disabled keys.
+	var probeHits atomic.Int32
+	srvNoProbe := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		probeHits.Add(1)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srvNoProbe.Close()
+	_ = callApp(t, aDiskDis, pluginabi.MethodPluginRegister, map[string]any{
+		"schema_version": pluginabi.SchemaVersion,
+		"config_yaml":    []byte("enabled: true\nbase_url: " + srvNoProbe.URL + "\n"),
+	})
+	_, _ = aDiskDis.refreshAllAccounts(context.Background())
+	_ = callApp(t, aDiskDis, pluginabi.MethodModelForAuth, pluginapi.AuthModelRequest{
+		AuthID:       "disk-dis.json",
+		AuthProvider: "juice",
+		StorageJSON:  []byte(`{"type":"juice","api_key":"ms_live_disk_dis_key_12345"}`),
+	})
+	if probeHits.Load() != 0 {
+		t.Fatalf("background probes called Juice %d times for disk-disabled key", probeHits.Load())
 	}
 }
 

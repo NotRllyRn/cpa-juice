@@ -912,6 +912,12 @@ func (a *application) handleModelsForAuth(raw []byte) []byte {
 		prefix := juice.SanitizeKeyPrefix(apiKey)
 		cfg, fence, matched, exists := a.tracker.PeekObservationWithExists(req.AuthID, fp, a.now())
 		status := a.inspectCommittedKey(req.AuthID, fp)
+		if status == committedAuthDisabled || status == committedAuthDisabledMismatch {
+			return okEnvelope(pluginapi.ModelResponse{
+				Provider: juice.ProviderID,
+				Models:   staticJuiceModels(),
+			})
+		}
 		canTrack := status == committedAuthActive ||
 			(a.host == nil) ||
 			(status == committedAuthNotFound && exists && a.tracker.IsPendingRegistration(req.AuthID, a.now()))
@@ -1155,8 +1161,12 @@ func (a *application) handleExecutorExecute(raw []byte) []byte {
 		})
 	}
 	shouldRefresh := false
+	removeIfUnknown := false
 	defer func() {
 		a.tracker.ReleaseReservation(req.AuthID, resID, fence, a.now())
+		if removeIfUnknown {
+			a.tracker.RemoveIfUnknown(req.AuthID, fence)
+		}
 		if shouldRefresh {
 			a.refreshAccountAsync(cfg, fence, req.AuthID, apiKey, effectiveProxy, prefix, fp)
 		}
@@ -1185,7 +1195,11 @@ func (a *application) handleExecutorExecute(raw []byte) []byte {
 	}
 
 	createCheck := func() error {
-		if _, reason, operational := a.isOperational(); !operational {
+		curCfg, curEpoch, reason, operational := a.operationalWithEpoch()
+		if !operational || (fence.Epoch != 0 && fence.Epoch != curEpoch) || curCfg.BaseURL != cfg.BaseURL {
+			if reason == "" {
+				reason = "cpa-juice configuration changed; retry"
+			}
 			return &juice.APIError{
 				HTTPStatus: http.StatusServiceUnavailable,
 				Code:       "PLUGIN_DISABLED",
@@ -1204,6 +1218,11 @@ func (a *application) handleExecutorExecute(raw []byte) []byte {
 	}
 	gen, err := client.CreateGenerationWithCheck(ctx, apiKey, createReq, resID, createCheck)
 	if err != nil {
+		var amb *juice.AmbiguousCreateError
+		var guardAPIErr *juice.APIError
+		if !errors.As(err, &amb) && errors.As(err, &guardAPIErr) && (guardAPIErr.Code == "CREDENTIAL_INACTIVE" || guardAPIErr.Code == "PLUGIN_DISABLED") {
+			removeIfUnknown = true
+		}
 		var ambig *juice.AmbiguousCreateError
 		if errors.As(err, &ambig) {
 			var wrappedAPI *juice.APIError
@@ -1433,7 +1452,11 @@ func (a *application) handleExecutorExecuteStream(raw []byte) []byte {
 		Wait:   "none",
 	}
 	createCheck := func() error {
-		if _, reason, operational := a.isOperational(); !operational {
+		curCfg, curEpoch, reason, operational := a.operationalWithEpoch()
+		if !operational || (fence.Epoch != 0 && fence.Epoch != curEpoch) || curCfg.BaseURL != cfg.BaseURL {
+			if reason == "" {
+				reason = "cpa-juice configuration changed; retry"
+			}
 			return &juice.APIError{
 				HTTPStatus: http.StatusServiceUnavailable,
 				Code:       "PLUGIN_DISABLED",
@@ -1452,6 +1475,12 @@ func (a *application) handleExecutorExecuteStream(raw []byte) []byte {
 	}
 	gen, err := client.CreateGenerationWithCheck(createCtx, apiKey, createReq, resID, createCheck)
 	if err != nil {
+		var amb *juice.AmbiguousCreateError
+		var guardAPIErr *juice.APIError
+		if !errors.As(err, &amb) && errors.As(err, &guardAPIErr) && (guardAPIErr.Code == "CREDENTIAL_INACTIVE" || guardAPIErr.Code == "PLUGIN_DISABLED") {
+			a.tracker.ReleaseReservation(req.AuthID, resID, fence, a.now())
+			a.tracker.RemoveIfUnknown(req.AuthID, fence)
+		}
 		var ambig *juice.AmbiguousCreateError
 		if errors.As(err, &ambig) {
 			var wrappedAPI *juice.APIError
@@ -2047,8 +2076,10 @@ func (a *application) handleAddAccount(baseCtx context.Context, body []byte) []b
 						if matched {
 							fence.Epoch = origEpoch
 							st, _ = a.tracker.RecordAccount(authID, f.Label, prefix, fp, snap, fence, a.now())
-						} else {
+						} else if a.tracker.IsCurrentKey(authID, fp, origEpoch) {
 							st, _ = a.tracker.Get(authID, a.now())
+						} else {
+							st = juice.BuildAccountState(authID, f.Label, prefix, &snap, cfg, a.now())
 						}
 					}
 					return mgmtJSON(http.StatusOK, map[string]any{
@@ -2203,22 +2234,11 @@ func (a *application) handleAddAccount(baseCtx context.Context, body []byte) []b
 					var existingState juice.AccountState
 					if !parsed.Disabled {
 						var ok bool
-						existingState, ok = a.tracker.Get(fileName, a.now())
+						if a.tracker.IsCurrentKey(fileName, fp, origEpoch) {
+							existingState, ok = a.tracker.Get(fileName, a.now())
+						}
 						if !ok {
-							existingState = juice.AccountState{
-								AuthID:                fileName,
-								Label:                 label,
-								KeyPrefix:             prefix,
-								Enabled:               snap.Enabled,
-								BalanceUSD:            snap.Credits.BalanceUSD,
-								AvailableUSD:          snap.Credits.AvailableUSD,
-								HeldUSD:               snap.Credits.HeldUSD,
-								InFlightDesigns:       snap.Credits.InFlightDesigns,
-								EstimatedPerDesignUSD: snap.Credits.EstimatedPerDesignUSD,
-								DesignsLeft:           snap.Credits.DesignsLeft,
-								BillingExempt:         snap.Credits.BillingExempt,
-								ActiveJobs:            snap.ActiveJobs,
-							}
+							existingState = juice.BuildAccountState(fileName, label, prefix, &snap, cfg, a.now())
 						}
 					}
 					return mgmtJSON(http.StatusOK, map[string]any{
@@ -2317,14 +2337,25 @@ func (a *application) refreshAllAccounts(baseCtx context.Context) (int, []string
 			}
 			continue
 		}
-		apiKey, proxyURL, err := juice.ExtractAPIKey(rawJSON)
-		if err != nil {
+		parsedAuth, isJuiceAuth, err := juice.ParseStoredAuth(rawJSON)
+		if err != nil || !isJuiceAuth {
 			// Preserve cached quota/state on parse failure (e.g. transient
 			// truncation during in-place rewrite) so exhausted wallets aren't probed.
-			errs = append(errs, fmt.Sprintf("%s: %v", t.authID, err))
+			if err != nil {
+				errs = append(errs, fmt.Sprintf("%s: %v", t.authID, err))
+			}
 			continue
 		}
+		apiKey := parsedAuth.APIKey
+		proxyURL := parsedAuth.ProxyURL
 		fp := juice.KeyFingerprint(apiKey)
+		if parsedAuth.Disabled {
+			// File is disabled on disk even before CPA's watcher updates f.Disabled:
+			// skip adoption and GetAccount, and drop from known so Prune removes it.
+			a.tracker.ClearPendingRegistrationIfFingerprint(t.authID, fp)
+			delete(known, t.authID)
+			continue
+		}
 		prefix := juice.SanitizeKeyPrefix(apiKey)
 		obsCfg, fence, adopted := a.tracker.AdoptKeyWithFence(t.authID, fp, preFence, a.now())
 		if !adopted || !obsCfg.Enabled {

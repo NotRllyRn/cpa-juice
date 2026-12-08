@@ -12,11 +12,13 @@ import (
 	"io"
 	"mime"
 	"net/http"
+	"net/http/httptrace"
 	"net/url"
 	"regexp"
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/proxyutil"
@@ -612,6 +614,9 @@ func (c *Client) CreateGenerationWithCheck(ctx context.Context, apiKey string, r
 			case <-timer.C:
 			}
 		}
+		attemptCtx := ctx
+		var cancelAttempt context.CancelFunc
+		var guardErr atomic.Pointer[error]
 		if canAttempt != nil {
 			if checkErr := canAttempt(); checkErr != nil {
 				if ambiguous {
@@ -619,9 +624,28 @@ func (c *Client) CreateGenerationWithCheck(ctx context.Context, apiKey string, r
 				}
 				return Generation{}, checkErr
 			}
+			attemptCtx, cancelAttempt = context.WithCancel(ctx)
+			trace := &httptrace.ClientTrace{
+				GetConn: func(string) {
+					if err := canAttempt(); err != nil {
+						guardErr.CompareAndSwap(nil, &err)
+						cancelAttempt()
+					}
+				},
+			}
+			attemptCtx = httptrace.WithClientTrace(attemptCtx, trace)
 		}
 
-		raw, reqID, err := c.doRawBytes(ctx, http.MethodPost, "/v1/generations", apiKey, idempotencyKey, encoded)
+		raw, reqID, err := c.doRawBytes(attemptCtx, http.MethodPost, "/v1/generations", apiKey, idempotencyKey, encoded)
+		if cancelAttempt != nil {
+			cancelAttempt()
+		}
+		if gErr := guardErr.Load(); gErr != nil && err != nil {
+			if ambiguous {
+				return Generation{}, &AmbiguousCreateError{Cause: *gErr}
+			}
+			return Generation{}, *gErr
+		}
 		if err == nil {
 			var idProbe struct {
 				ID    string `json:"id"`

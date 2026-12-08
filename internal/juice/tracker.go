@@ -880,6 +880,27 @@ func (t *Tracker) ClearPendingRegistrationIfFingerprint(authID, fingerprint stri
 	}
 }
 
+// RemoveIfUnknown deletes a provisional unverified StateUnknown record when a
+// pre-POST eligibility check rejects an untracked credential before any remote
+// call is made, preventing phantom accounts in pool status.
+func (t *Tracker) RemoveIfUnknown(authID string, fence WriteFence) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if fence.Epoch != 0 && fence.Epoch != t.epoch {
+		return
+	}
+	rec, ok := t.accounts[authID]
+	if !ok {
+		return
+	}
+	if fence.CredVersion != 0 && fence.CredVersion != rec.credVersion {
+		return
+	}
+	if rec.state.State == StateUnknown && rec.lastVerifiedAt.IsZero() && t.activeReservationsForVersionLocked(rec) == 0 {
+		delete(t.accounts, authID)
+	}
+}
+
 func (t *Tracker) MarkUnknown(authID string, fence WriteFence) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
