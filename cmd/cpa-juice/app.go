@@ -564,8 +564,8 @@ func (a *application) handleAuthRefresh(raw []byte) []byte {
 		}
 		return errorEnvelope(juice.MapErrorToPluginError(err, cfg, false))
 	}
-	st, accepted := a.tracker.RecordAccount(req.AuthID, snap.Auth.Name, prefix, fp, snap, fence, a.now())
-	if !accepted && !a.tracker.IsCurrentKey(req.AuthID, fp) {
+	st, accepted := a.tracker.RecordAccount(req.AuthID, "", prefix, fp, snap, fence, a.now())
+	if !accepted && !a.tracker.IsCurrentKey(req.AuthID, fp, fence.Epoch) {
 		return errorEnvelope(&pluginabi.Error{
 			Code:       pluginabi.ErrorCodeRequestScoped,
 			Message:    "auth refresh superseded by newer or deleted credential",
@@ -638,7 +638,7 @@ func (a *application) handleModelsForAuth(raw []byte) []byte {
 			defer cancel()
 			if matched && (rotated || a.tracker.ShouldRefresh(req.AuthID, a.now())) {
 				if snap, err := client.GetAccount(ctx, apiKey); err == nil {
-					_, _ = a.tracker.RecordAccount(req.AuthID, snap.Auth.Name, prefix, fp, snap, fence, a.now())
+					_, _ = a.tracker.RecordAccount(req.AuthID, "", prefix, fp, snap, fence, a.now())
 				} else {
 					var apiErr *juice.APIError
 					if errors.As(err, &apiErr) {
@@ -1269,7 +1269,7 @@ func (a *application) handleQuotaFetch(raw []byte) []byte {
 		return errorEnvelope(juice.MapErrorToPluginError(err, cfg, false))
 	}
 
-	st, _ := a.tracker.RecordAccount(req.AuthID, snap.Auth.Name, prefix, fp, snap, fence, a.now())
+	st, _ := a.tracker.RecordAccount(req.AuthID, "", prefix, fp, snap, fence, a.now())
 	return okEnvelope(buildQuotaResponse(st))
 }
 
@@ -1332,7 +1332,7 @@ func (a *application) handleQuotaReset(raw []byte) []byte {
 		}
 		return okEnvelope(pluginapi.QuotaResetResponse{Success: false, Message: juice.SanitizeMessage(err.Error())})
 	}
-	st, accepted := a.tracker.RecordAccount(req.AuthID, snap.Auth.Name, prefix, fp, snap, fence, a.now())
+	st, accepted := a.tracker.RecordAccount(req.AuthID, "", prefix, fp, snap, fence, a.now())
 	if !accepted {
 		return okEnvelope(pluginapi.QuotaResetResponse{
 			Success: false,
@@ -1345,19 +1345,11 @@ func (a *application) handleQuotaReset(raw []byte) []byte {
 			Message: fmt.Sprintf("account still unavailable: $%.2f available (%d designs left, state=%s)", st.AvailableUSD, st.DesignsLeft, st.State),
 		})
 	}
-	if strings.TrimSpace(req.AuthIndex) != "" {
-		if err := a.host(pluginabi.MethodHostRoutingResetCooldown, pluginapi.HostRoutingResetCooldownRequest{
-			AuthIndex: req.AuthIndex,
-		}, nil); err != nil {
-			return okEnvelope(pluginapi.QuotaResetResponse{
-				Success: false,
-				Message: "refreshed balance, but failed to reset CPA cooldown: " + err.Error(),
-			})
-		}
-	}
+	// CPA's management quota-reset handler calls authManager.ResetQuota once we
+	// return Success: true, so do not invoke host.routing.reset_cooldown twice.
 	return okEnvelope(pluginapi.QuotaResetResponse{
 		Success: true,
-		Message: fmt.Sprintf("refreshed and cleared cooldown: $%.2f available (%d designs left)", st.AvailableUSD, st.DesignsLeft),
+		Message: fmt.Sprintf("refreshed and ready to clear cooldown: $%.2f available (%d designs left)", st.AvailableUSD, st.DesignsLeft),
 	})
 }
 
@@ -1567,15 +1559,15 @@ func (a *application) handleAddAccount(baseCtx context.Context, body []byte) []b
 	if chmodErr != nil || writeErr != nil || syncErr != nil || closeErr != nil {
 		return mgmtJSON(http.StatusInternalServerError, map[string]string{"error": "failed to write temporary auth file"})
 	}
-	// Hold a.mu.RLock across the final epoch + authDir checks, atomic publish,
-	// and tracker adoption so plugin.reconfigure / auth-dir changes or newer
-	// replacements cannot interleave with publication.
+	// Hold a.mu.RLock across the final config/enabled/epoch/authDir checks,
+	// atomic publish, and tracker adoption so plugin.reconfigure / auth-dir
+	// changes or newer replacements cannot interleave with publication.
 	a.mu.RLock()
-	if origEpoch != a.tracker.Epoch() {
+	if a.stopping || !a.hasValidConfig || !a.cfg.Enabled || origEpoch != a.tracker.Epoch() {
 		a.mu.RUnlock()
 		return mgmtJSON(http.StatusConflict, map[string]string{"error": "plugin configuration changed while saving account; retry"})
 	}
-	if a.cachedAuthDir != "" && a.cachedAuthDir != authDir {
+	if a.cachedAuthDir != "" && filepath.Clean(a.cachedAuthDir) != filepath.Clean(authDir) {
 		a.mu.RUnlock()
 		return mgmtJSON(http.StatusConflict, map[string]string{"error": "CPA auth directory changed while saving account; retry"})
 	}
@@ -1601,6 +1593,20 @@ func (a *application) handleAddAccount(baseCtx context.Context, body []byte) []b
 	a.mu.RUnlock()
 	if publishErr != nil {
 		if !input.Replace && os.IsExist(publishErr) {
+			// Immediate retry before CPA's file watcher registers the file:
+			// if the existing file on disk holds the exact same API key, return
+			// idempotent 200 OK instead of 409 Conflict.
+			if existingRaw, readErr := os.ReadFile(candidatePath); readErr == nil {
+				if existingKey, _, parseErr := juice.ExtractAPIKey(existingRaw); parseErr == nil && juice.KeyFingerprint(existingKey) == fp {
+					existingState, _ := a.tracker.Get(fileName, a.now())
+					return mgmtJSON(http.StatusOK, map[string]any{
+						"file":           fileName,
+						"path":           candidatePath,
+						"already_exists": true,
+						"account":        existingState,
+					})
+				}
+			}
 			return mgmtJSON(http.StatusConflict, map[string]string{
 				"error": fmt.Sprintf("file %s already exists on disk; set replace=true to overwrite", fileName),
 			})
@@ -1745,7 +1751,7 @@ func (a *application) refreshAccountAsync(cfg juice.Config, origFence juice.Writ
 			}
 			return
 		}
-		_, _ = a.tracker.RecordAccount(authID, snap.Auth.Name, prefix, fp, snap, fence, a.now())
+		_, _ = a.tracker.RecordAccount(authID, "", prefix, fp, snap, fence, a.now())
 	}()
 }
 

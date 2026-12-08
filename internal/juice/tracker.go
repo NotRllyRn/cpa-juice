@@ -197,10 +197,14 @@ func (t *Tracker) RecordAuthoritativeKey(authID, fingerprint string, now time.Ti
 	}
 }
 
-// IsCurrentKey reports whether authID is currently tracked with the given key fingerprint.
-func (t *Tracker) IsCurrentKey(authID, fingerprint string) bool {
+// IsCurrentKey reports whether authID is currently tracked with the given key
+// fingerprint in the expected epoch (if non-zero).
+func (t *Tracker) IsCurrentKey(authID, fingerprint string, expectedEpoch uint64) bool {
 	t.mu.RLock()
 	defer t.mu.RUnlock()
+	if expectedEpoch != 0 && expectedEpoch != t.epoch {
+		return false
+	}
 	rec, ok := t.accounts[authID]
 	if !ok {
 		return false
@@ -296,10 +300,11 @@ func (t *Tracker) adoptKeyWithFence(authID, fingerprint string, preFence WriteFe
 	}
 	if t.isFencedByPruneLocked(authID, preFence) {
 		// Allow recreating a tombstoned authID ONLY when the caller verified it
-		// is committed in CPA AND no newer prune happened since the tombstone was observed.
+		// is committed in CPA AND this specific authID was not pruned again since
+		// BeginObservation (unrelated deletions of other accounts must not block it).
 		_, exists := t.accounts[authID]
 		tombSeq, deleted := t.tombstones[authID]
-		if !allowRecreateTombstone || exists || !deleted || preFence.PruneSeq != tombSeq-1 || t.pruneSeq != tombSeq {
+		if !allowRecreateTombstone || exists || !deleted || preFence.PruneSeq != tombSeq-1 {
 			return t.cfg, WriteFence{}, false
 		}
 	}
@@ -698,8 +703,11 @@ func (t *Tracker) Prune(knownIDs map[string]struct{}, expectedInventoryVersion, 
 		return
 	}
 	var deleted []string
-	for id := range t.accounts {
+	for id, rec := range t.accounts {
 		if _, ok := knownIDs[id]; !ok {
+			if t.activeReservationsForVersionLocked(rec) > 0 {
+				continue
+			}
 			deleted = append(deleted, id)
 		}
 	}
@@ -1029,6 +1037,7 @@ func (t *Tracker) getOrCreateLocked(authID string) *accountRecord {
 		}
 		t.accounts[authID] = rec
 		delete(t.tombstones, authID)
+		t.inventoryVersion++
 	}
 	return rec
 }

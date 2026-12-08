@@ -688,3 +688,110 @@ func TestRound9MalformedParseDeletedRPCAndConcurrentQuotaRefresh(t *testing.T) {
 		t.Fatalf("concurrent quota.fetch caused healthy auth.refresh to fail: %+v", rEnv.Error)
 	}
 }
+
+func TestRound10PruneReservationTombstoneRetryLabelAndEpochRefresh(t *testing.T) {
+	// 1. Prune must NEVER erase an account with a live reservation or created after BeginInventorySnapshot.
+	tr := juice.NewTracker(juice.DefaultConfig())
+	now := time.Now()
+	maxJobs := 12
+	inv, seq, _ := tr.BeginInventorySnapshot()
+	_, fNew, _ := tr.BeginObservation("brand-new.json", "fp-new", now)
+	tr.RecordAccount("brand-new.json", "custom-label", "ms_live_new...", "fp-new", juice.AccountSnapshot{
+		Enabled: true, Limits: juice.AccountLimits{MaxActiveJobs: &maxJobs},
+		Credits: juice.AccountCredits{AvailableUSD: 3, BalanceUSD: 3, EstimatedPerDesignUSD: 0.6, DesignsLeft: 5},
+	}, fNew, now)
+	if !tr.TryReserve("brand-new.json", "res-1", fNew, now) {
+		t.Fatal("expected TryReserve to succeed")
+	}
+	// Old inventory listing does not include brand-new.json -> Prune must NOT delete it!
+	tr.Prune(map[string]struct{}{}, inv, seq)
+	if st, ok := tr.Get("brand-new.json", now); !ok || st.LocalReservations != 1 {
+		t.Fatalf("Prune erased newly created account with live reservation: ok=%v st=%+v", ok, st)
+	}
+
+	// 2. Unrelated deletion of B must NOT block re-adding tombstoned A.
+	_, fA, _ := tr.BeginObservation("A.json", "fp-A", now)
+	_, fB, _ := tr.BeginObservation("B.json", "fp-B", now)
+	_ = fA
+	_ = fB
+	inv1, seq1, _ := tr.BeginInventorySnapshot()
+	tr.Prune(map[string]struct{}{"brand-new.json": {}, "B.json": {}}, inv1, seq1) // deletes A (tombSeq=1)
+	inv2, seq2, _ := tr.BeginInventorySnapshot()
+	tr.Prune(map[string]struct{}{"brand-new.json": {}}, inv2, seq2) // deletes B (tombSeq=2, global pruneSeq=2)
+	// Re-add A: BeginObservation sees A's tombSeq=1 -> PruneSeq=0; AdoptVerifiedKey must succeed despite B advancing global pruneSeq to 2!
+	_, preA, matchedA := tr.BeginObservation("A.json", "fp-A", now.Add(time.Second))
+	if matchedA {
+		t.Fatal("expected matched=false for tombstoned A")
+	}
+	if _, _, adoptedA := tr.AdoptVerifiedKey("A.json", "fp-A", preA, now.Add(time.Second)); !adoptedA {
+		t.Fatal("unrelated deletion of B blocked re-adding tombstoned A")
+	}
+
+	// 3. Quota fetch must NOT overwrite custom label, and base_url change must fail stale auth.refresh with 409 (not zero balance).
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"jsonrpc":"2.0","id":1,"result":{"structuredContent":{"auth":{"type":"api_key","id":"k_lbl","name":"JuiceKeyName","prefix":"ms_live_lbl"},"enabled":true,"active_jobs":0,"limits":{"max_active_jobs":12},"credits":{"available_usd":3,"balance_usd":3,"held_usd":0,"in_flight_designs":0,"estimated_per_design_usd":0.6,"designs_left":5,"billing_exempt":false}}}}`))
+	}))
+	defer srv.Close()
+
+	authDir := t.TempDir()
+	var resetCooldownCalls atomic.Int32
+	a := newApplication(func(method string, payload any, dst any) error {
+		switch method {
+		case pluginabi.MethodHostAuthList:
+			return json.Unmarshal([]byte(`{"files":[]}`), dst)
+		case pluginabi.MethodHostRoutingResetCooldown:
+			resetCooldownCalls.Add(1)
+		}
+		return nil
+	})
+	defer a.stop()
+	_ = callApp(t, a, pluginabi.MethodPluginRegister, map[string]any{
+		"schema_version": pluginabi.SchemaVersion,
+		"config_yaml":    []byte("enabled: true\nbase_url: " + srv.URL + "\n"),
+	})
+	_ = callApp(t, a, pluginabi.MethodModelStatic, pluginapi.StaticModelRequest{
+		Host: pluginapi.HostConfigSummary{AuthDir: authDir},
+	})
+	// Add account with custom label -> 201, then immediate retry before watcher sees it -> idempotent 200!
+	addBody := []byte(`{"api_key":"ms_live_label_key_1234567","label":"My Custom Wallet"}`)
+	env1 := callApp(t, a, pluginabi.MethodManagementHandle, pluginapi.ManagementRequest{
+		Method: http.MethodPost, Path: "/v0/management/cpa-juice/accounts", Body: addBody,
+	})
+	var mr1 pluginapi.ManagementResponse
+	_ = json.Unmarshal(env1.Result, &mr1)
+	if mr1.StatusCode != http.StatusCreated {
+		t.Fatalf("expected 201 on first add, got %d: %s", mr1.StatusCode, string(mr1.Body))
+	}
+	env2 := callApp(t, a, pluginabi.MethodManagementHandle, pluginapi.ManagementRequest{
+		Method: http.MethodPost, Path: "/v0/management/cpa-juice/accounts", Body: addBody,
+	})
+	var mr2 pluginapi.ManagementResponse
+	_ = json.Unmarshal(env2.Result, &mr2)
+	if mr2.StatusCode != http.StatusOK || !strings.Contains(string(mr2.Body), `"already_exists":true`) {
+		t.Fatalf("expected idempotent 200 on immediate retry before watcher sync, got %d: %s", mr2.StatusCode, string(mr2.Body))
+	}
+	// Quota fetch must preserve "My Custom Wallet" instead of overwriting with "JuiceKeyName".
+	_ = callApp(t, a, pluginabi.MethodQuotaFetch, pluginapi.QuotaFetchRequest{
+		AuthID:      "juice-k_lbl.json",
+		Provider:    "juice",
+		StorageJSON: []byte(`{"type":"juice","api_key":"ms_live_label_key_1234567","label":"My Custom Wallet"}`),
+	})
+	if st, ok := a.tracker.Get("juice-k_lbl.json", time.Now()); !ok || st.Label != "My Custom Wallet" {
+		t.Fatalf("quota.fetch overwrote custom label: ok=%v label=%q", ok, st.Label)
+	}
+	// Quota reset must NOT call host.routing.reset_cooldown (CPA's management handler resets once).
+	qrEnv := callApp(t, a, pluginabi.MethodQuotaReset, pluginapi.QuotaResetRequest{
+		AuthID:      "juice-k_lbl.json",
+		AuthIndex:   "idx-1",
+		Provider:    "juice",
+		StorageJSON: []byte(`{"type":"juice","api_key":"ms_live_label_key_1234567"}`),
+	})
+	if !qrEnv.OK || resetCooldownCalls.Load() != 0 {
+		t.Fatalf("expected quota.reset to succeed without duplicate host.routing.reset_cooldown; ok=%v calls=%d", qrEnv.OK, resetCooldownCalls.Load())
+	}
+	// IsCurrentKey must reject stale epoch.
+	if a.tracker.IsCurrentKey("juice-k_lbl.json", juice.KeyFingerprint("ms_live_label_key_1234567"), a.tracker.Epoch()-1) {
+		t.Fatal("IsCurrentKey matched stale epoch")
+	}
+}
