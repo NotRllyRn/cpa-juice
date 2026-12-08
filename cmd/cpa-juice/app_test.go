@@ -1649,6 +1649,7 @@ func TestRound17PlaygroundSlotMidPostDebitDupNullLegacyProxyAndRollbackResume(t 
 		"schema_version": pluginabi.SchemaVersion,
 		"config_yaml":    []byte("enabled: true\nbase_url: " + srvDis.URL + "\n"),
 	})
+	aDis.recordHostSummary(pluginapi.HostConfigSummary{})
 	disEnv := callApp(t, aDis, pluginabi.MethodManagementHandle, pluginapi.ManagementRequest{
 		Method: http.MethodPost,
 		Path:   "/v0/management/cpa-juice/accounts",
@@ -1794,6 +1795,7 @@ func TestRound17PlaygroundSlotMidPostDebitDupNullLegacyProxyAndRollbackResume(t 
 		"schema_version": pluginabi.SchemaVersion,
 		"config_yaml":    []byte("enabled: true\nbase_url: " + srvMidDis.URL + "\n"),
 	})
+	aMidDis.recordHostSummary(pluginapi.HostConfigSummary{})
 	qrMid := callApp(t, aMidDis, pluginabi.MethodQuotaReset, pluginapi.QuotaResetRequest{
 		AuthID:      "mid.json",
 		Provider:    "juice",
@@ -2320,6 +2322,7 @@ func TestRound17PlaygroundSlotMidPostDebitDupNullLegacyProxyAndRollbackResume(t 
 		"schema_version": pluginabi.SchemaVersion,
 		"config_yaml":    []byte("enabled: true\nbase_url: " + srvDis.URL + "\n"),
 	})
+	aDiskDis.recordHostSummary(pluginapi.HostConfigSummary{})
 	dupDisEnv = callApp(t, aDiskDis, pluginabi.MethodManagementHandle, pluginapi.ManagementRequest{
 		Method: http.MethodPost,
 		Path:   "/v0/management/cpa-juice/accounts",
@@ -2417,6 +2420,7 @@ func TestRound17PlaygroundSlotMidPostDebitDupNullLegacyProxyAndRollbackResume(t 
 		"schema_version": pluginabi.SchemaVersion,
 		"config_yaml":    []byte("enabled: true\nbase_url: " + srvNoProbe.URL + "\n"),
 	})
+	aDiskDis.recordHostSummary(pluginapi.HostConfigSummary{})
 	_, _ = aDiskDis.refreshAllAccounts(context.Background())
 	_ = callApp(t, aDiskDis, pluginabi.MethodModelForAuth, pluginapi.AuthModelRequest{
 		AuthID:       "disk-dis.json",
@@ -2440,6 +2444,27 @@ func TestRound17PlaygroundSlotMidPostDebitDupNullLegacyProxyAndRollbackResume(t 
 	}
 	if _, ok := trGK.GetForKey("gk.json", "fp-b", trGK.Epoch(), nowGK); ok {
 		t.Fatal("GetForKey returned state for mismatched fingerprint")
+	}
+
+	// Round 44 regressions:
+	// 1. GetVerifiedForFence rejects unverified StateUnknown and mismatched CredVersion after A->B->A rotation.
+	trABA := juice.NewTracker(juice.DefaultConfig())
+	nowABA := time.Now()
+	_, fA1, _ := trABA.BeginObservation("aba.json", "fp-a", nowABA)
+	trABA.RecordAccount("aba.json", "a", "ms_live_a", "fp-a", juice.AccountSnapshot{
+		Enabled: true,
+		Credits: juice.AccountCredits{AvailableUSD: 3, BalanceUSD: 3, EstimatedPerDesignUSD: 0.6, DesignsLeft: 5},
+	}, fA1, nowABA)
+	// Rotate A -> B -> A without verifying the new A record yet (StateUnknown, credVersion=3).
+	trABA.RecordAuthoritativeKey("aba.json", "fp-b", nowABA.Add(time.Second))
+	trABA.RecordAuthoritativeKey("aba.json", "fp-a", nowABA.Add(2*time.Second))
+	if _, ok := trABA.GetVerifiedForFence("aba.json", "fp-a", fA1, nowABA.Add(3*time.Second)); ok {
+		t.Fatal("GetVerifiedForFence accepted unverified StateUnknown / mismatched CredVersion after A->B->A")
+	}
+	// 2. CLIENT_DISCONNECTED maps to 499 connection_lifecycle.
+	peDisc := juice.MapErrorToPluginError(&juice.APIError{HTTPStatus: 499, Code: "CLIENT_DISCONNECTED", Message: "request canceled"}, juice.DefaultConfig(), false)
+	if peDisc.Code != pluginabi.ErrorCodeConnectionLifecycle || peDisc.HTTPStatus != 499 {
+		t.Fatalf("CLIENT_DISCONNECTED mapped unexpectedly: %+v", peDisc)
 	}
 }
 

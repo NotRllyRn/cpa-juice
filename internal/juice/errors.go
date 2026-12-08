@@ -198,6 +198,13 @@ func MapErrorToPluginError(err error, cfg Config, afterCreate bool) *pluginabi.E
 			Retryable:         true,
 		}
 
+	case apiErr.Code == "CLIENT_DISCONNECTED":
+		return &pluginabi.Error{
+			Code:       pluginabi.ErrorCodeConnectionLifecycle,
+			Message:    "request canceled",
+			HTTPStatus: 499,
+		}
+
 	case apiErr.Code == "CREDENTIAL_INACTIVE":
 		return &pluginabi.Error{
 			Code:              pluginabi.ErrorCodeTransientRateLimit,

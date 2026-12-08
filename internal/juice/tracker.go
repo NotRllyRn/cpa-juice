@@ -234,6 +234,28 @@ func (t *Tracker) GetForKey(authID, fingerprint string, expectedEpoch uint64, no
 	return t.effectiveStateLocked(rec, now), true
 }
 
+// GetVerifiedForFence atomically verifies that authID matches fingerprint,
+// fence.Epoch, and fence.CredVersion AND already holds a verified snapshot
+// (preventing returning an unverified zero balance after A->B->A rotation).
+func (t *Tracker) GetVerifiedForFence(authID, fingerprint string, fence WriteFence, now time.Time) (AccountState, bool) {
+	t.mu.RLock()
+	defer t.mu.RUnlock()
+	if fence.Epoch != 0 && fence.Epoch != t.epoch {
+		return AccountState{}, false
+	}
+	rec, ok := t.accounts[authID]
+	if !ok || fingerprint == "" || rec.keyFingerprint != fingerprint {
+		return AccountState{}, false
+	}
+	if fence.CredVersion != 0 && rec.credVersion != fence.CredVersion {
+		return AccountState{}, false
+	}
+	if rec.lastVerifiedAt.IsZero() || rec.state.State == StateUnknown {
+		return AccountState{}, false
+	}
+	return t.effectiveStateLocked(rec, now), true
+}
+
 // PeekObservation captures (Config, WriteFence, matched) WITHOUT creating or
 // mutating any account record. Use when a subsequent validation step (such as
 // an on-disk file check) may reject the request before touching pool state.

@@ -88,18 +88,25 @@ func (a *application) isOperational() (juice.Config, string, bool) {
 }
 
 func (a *application) operationalWithEpoch() (juice.Config, uint64, string, bool) {
+	cfg, epoch, _, _, reason, ok := a.operationalHostSnapshot()
+	return cfg, epoch, reason, ok
+}
+
+// operationalHostSnapshot atomically captures config, tracker epoch, cached
+// CPA host proxy, and awaitingHostSummary under a single lock.
+func (a *application) operationalHostSnapshot() (juice.Config, uint64, string, bool, string, bool) {
 	a.mu.RLock()
 	defer a.mu.RUnlock()
 	if !a.hasValidConfig {
 		if a.configErr != "" {
-			return a.cfg, 0, "cpa-juice configuration invalid: " + a.configErr, false
+			return a.cfg, 0, a.cachedHostProxy, a.awaitingHostSummary, "cpa-juice configuration invalid: " + a.configErr, false
 		}
-		return a.cfg, 0, "cpa-juice plugin is not configured", false
+		return a.cfg, 0, a.cachedHostProxy, a.awaitingHostSummary, "cpa-juice plugin is not configured", false
 	}
 	if !a.cfg.Enabled {
-		return a.cfg, 0, "cpa-juice plugin is disabled", false
+		return a.cfg, 0, a.cachedHostProxy, a.awaitingHostSummary, "cpa-juice plugin is disabled", false
 	}
-	return a.cfg, a.tracker.Epoch(), "", true
+	return a.cfg, a.tracker.Epoch(), a.cachedHostProxy, a.awaitingHostSummary, "", true
 }
 
 // recordHostSummary updates cached host proxy (including clears to "") and auth-dir.
@@ -158,14 +165,11 @@ func (a *application) configure(raw []byte, reconfigure bool) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 
-	if reconfigure {
-		// Invalidate cached auth-dir and host proxy across every hot reload
-		// (even invalid ones that retain the last valid plugin config) until
-		// model.static delivers the fresh HostConfigSummary.
-		a.cachedAuthDir = ""
-		a.cachedHostProxy = ""
-		a.awaitingHostSummary = true
-	}
+	// Invalidate cached auth-dir and host proxy across both initial register
+	// and every hot reload until model.static delivers the current HostConfigSummary.
+	a.cachedAuthDir = ""
+	a.cachedHostProxy = ""
+	a.awaitingHostSummary = true
 
 	if parseErr != nil {
 		a.configErr = parseErr.Error()
@@ -846,7 +850,7 @@ func (a *application) handleAuthRefresh(raw []byte) []byte {
 		var accepted bool
 		st, accepted = a.tracker.RecordAccount(req.AuthID, "", prefix, fp, snap, fence, a.now())
 		if !accepted {
-			curSt, ok := a.tracker.GetForKey(req.AuthID, fp, fence.Epoch, a.now())
+			curSt, ok := a.tracker.GetVerifiedForFence(req.AuthID, fp, fence, a.now())
 			if !ok {
 				return errorEnvelope(&pluginabi.Error{
 					Code:       pluginabi.ErrorCodeRequestScoped,
@@ -916,10 +920,25 @@ func (a *application) handleModelsForAuth(raw []byte) []byte {
 		fp := juice.KeyFingerprint(apiKey)
 		prefix := juice.SanitizeKeyPrefix(apiKey)
 		cfg, fence, matched, exists := a.tracker.PeekObservationWithExists(req.AuthID, fp, a.now())
-		status := a.inspectCommittedKey(req.AuthID, fp)
+		status, liveProxy := a.inspectCommittedKeyWithProxy(req.AuthID, fp)
 		wasPending := false
-		if a.host != nil && status != committedAuthActive {
-			if status == committedAuthNotFound && exists && a.tracker.IsPendingRegistration(req.AuthID, a.now()) {
+		if a.host != nil {
+			if status == committedAuthActive {
+				proxyURL = liveProxy
+			} else if status == committedAuthNotFound && exists && a.tracker.IsPendingRegistration(req.AuthID, a.now()) {
+				// Verify pending file still exists on disk, is enabled, and matches fp.
+				diskPath := a.resolveAuthFilePath(req.AuthID, nil)
+				if diskPath != "" {
+					rawDisk, rErr := readRegularFileLimited(diskPath, 1<<20)
+					if rErr != nil {
+						return okEnvelope(pluginapi.ModelResponse{Provider: juice.ProviderID, Models: staticJuiceModels()})
+					}
+					parsedDisk, isJuiceDisk, pErr := juice.ParseStoredAuth(rawDisk)
+					if pErr != nil || !isJuiceDisk || parsedDisk.Disabled || juice.KeyFingerprint(parsedDisk.APIKey) != fp {
+						return okEnvelope(pluginapi.ModelResponse{Provider: juice.ProviderID, Models: staticJuiceModels()})
+					}
+					proxyURL = parsedDisk.ProxyURL
+				}
 				wasPending = true
 			} else {
 				return okEnvelope(pluginapi.ModelResponse{
@@ -1217,8 +1236,15 @@ func (a *application) handleExecutorExecute(raw []byte) []byte {
 	}
 
 	createCheck := func() error {
-		curCfg, curEpoch, reason, operational := a.operationalWithEpoch()
-		if !operational || a.isAwaitingHostSummary() || (fence.Epoch != 0 && fence.Epoch != curEpoch) || curCfg.BaseURL != cfg.BaseURL {
+		if !a.isHostCallbackAlive(req.HostCallbackID) {
+			return &juice.APIError{
+				HTTPStatus: 499,
+				Code:       "CLIENT_DISCONNECTED",
+				Message:    "request canceled",
+			}
+		}
+		curCfg, curEpoch, curHostProxy, awaiting, reason, operational := a.operationalHostSnapshot()
+		if !operational || awaiting || (fence.Epoch != 0 && fence.Epoch != curEpoch) || curCfg.BaseURL != cfg.BaseURL {
 			if reason == "" {
 				reason = "cpa-juice configuration changed; retry"
 			}
@@ -1241,7 +1267,7 @@ func (a *application) handleExecutorExecute(raw []byte) []byte {
 			}
 			liveAuthProxy = committedProxy
 		}
-		if a.resolveProxyURL(curCfg, liveAuthProxy, "", false) != effectiveProxy {
+		if a.resolveProxyURL(curCfg, liveAuthProxy, curHostProxy, true) != effectiveProxy {
 			return &juice.APIError{
 				HTTPStatus: http.StatusServiceUnavailable,
 				Code:       "PLUGIN_DISABLED",
@@ -1254,7 +1280,7 @@ func (a *application) handleExecutorExecute(raw []byte) []byte {
 	if err != nil {
 		var amb *juice.AmbiguousCreateError
 		var guardAPIErr *juice.APIError
-		if !errors.As(err, &amb) && errors.As(err, &guardAPIErr) && (guardAPIErr.Code == "CREDENTIAL_INACTIVE" || guardAPIErr.Code == "PLUGIN_DISABLED") {
+		if !errors.As(err, &amb) && errors.As(err, &guardAPIErr) && (guardAPIErr.Code == "CREDENTIAL_INACTIVE" || guardAPIErr.Code == "PLUGIN_DISABLED" || guardAPIErr.Code == "CLIENT_DISCONNECTED") {
 			removeIfUnknown = true
 			return errorEnvelope(juice.MapErrorToPluginError(err, cfg, false))
 		}
@@ -1487,8 +1513,15 @@ func (a *application) handleExecutorExecuteStream(raw []byte) []byte {
 		Wait:   "none",
 	}
 	createCheck := func() error {
-		curCfg, curEpoch, reason, operational := a.operationalWithEpoch()
-		if !operational || a.isAwaitingHostSummary() || (fence.Epoch != 0 && fence.Epoch != curEpoch) || curCfg.BaseURL != cfg.BaseURL {
+		if !a.isHostCallbackAlive(req.HostCallbackID) {
+			return &juice.APIError{
+				HTTPStatus: 499,
+				Code:       "CLIENT_DISCONNECTED",
+				Message:    "request canceled",
+			}
+		}
+		curCfg, curEpoch, curHostProxy, awaiting, reason, operational := a.operationalHostSnapshot()
+		if !operational || awaiting || (fence.Epoch != 0 && fence.Epoch != curEpoch) || curCfg.BaseURL != cfg.BaseURL {
 			if reason == "" {
 				reason = "cpa-juice configuration changed; retry"
 			}
@@ -1511,7 +1544,7 @@ func (a *application) handleExecutorExecuteStream(raw []byte) []byte {
 			}
 			liveAuthProxy = committedProxy
 		}
-		if a.resolveProxyURL(curCfg, liveAuthProxy, "", false) != effectiveProxy {
+		if a.resolveProxyURL(curCfg, liveAuthProxy, curHostProxy, true) != effectiveProxy {
 			return &juice.APIError{
 				HTTPStatus: http.StatusServiceUnavailable,
 				Code:       "PLUGIN_DISABLED",
@@ -1524,7 +1557,7 @@ func (a *application) handleExecutorExecuteStream(raw []byte) []byte {
 	if err != nil {
 		var amb *juice.AmbiguousCreateError
 		var guardAPIErr *juice.APIError
-		if !errors.As(err, &amb) && errors.As(err, &guardAPIErr) && (guardAPIErr.Code == "CREDENTIAL_INACTIVE" || guardAPIErr.Code == "PLUGIN_DISABLED") {
+		if !errors.As(err, &amb) && errors.As(err, &guardAPIErr) && (guardAPIErr.Code == "CREDENTIAL_INACTIVE" || guardAPIErr.Code == "PLUGIN_DISABLED" || guardAPIErr.Code == "CLIENT_DISCONNECTED") {
 			a.tracker.ReleaseReservation(req.AuthID, resID, fence, a.now())
 			a.tracker.RemoveIfUnknown(req.AuthID, fence)
 			return errorEnvelope(juice.MapErrorToPluginError(err, cfg, false))
@@ -1839,7 +1872,7 @@ func (a *application) handleQuotaFetch(raw []byte) []byte {
 	}
 	st, accepted := a.tracker.RecordAccount(req.AuthID, "", prefix, fp, snap, fence, a.now())
 	if !accepted {
-		curSt, ok := a.tracker.GetForKey(req.AuthID, fp, fence.Epoch, a.now())
+		curSt, ok := a.tracker.GetVerifiedForFence(req.AuthID, fp, fence, a.now())
 		if !ok {
 			return errorEnvelope(&pluginabi.Error{
 				Code:       pluginabi.ErrorCodeRequestScoped,
@@ -2036,11 +2069,11 @@ func (a *application) handleAddAccount(baseCtx context.Context, body []byte) []b
 	a.addMu.Lock()
 	defer a.addMu.Unlock()
 
-	cfg, origEpoch, reason, operational := a.operationalWithEpoch()
+	cfg, origEpoch, cachedProxy, awaiting, reason, operational := a.operationalHostSnapshot()
 	if !operational {
 		return mgmtJSON(http.StatusServiceUnavailable, map[string]string{"error": reason})
 	}
-	if a.isAwaitingHostSummary() {
+	if awaiting {
 		return mgmtJSON(http.StatusServiceUnavailable, map[string]string{
 			"error": "CPA host configuration refresh in progress after reload; retry",
 		})
@@ -2064,7 +2097,7 @@ func (a *application) handleAddAccount(baseCtx context.Context, body []byte) []b
 		return mgmtJSON(http.StatusBadRequest, map[string]string{"error": err.Error()})
 	}
 
-	client, err := a.newClient(cfg, proxyURL, "", false)
+	client, err := a.newClient(cfg, proxyURL, cachedProxy, true)
 	if err != nil {
 		return mgmtJSON(http.StatusBadRequest, map[string]string{"error": err.Error()})
 	}
@@ -2433,8 +2466,13 @@ func (a *application) refreshAllAccounts(baseCtx context.Context) (int, []string
 		if !adopted || !obsCfg.Enabled {
 			continue
 		}
+		curCfg, curEpoch, curHostProxy, awaiting, _, okOp := a.operationalHostSnapshot()
+		if !okOp || awaiting || (fence.Epoch != 0 && fence.Epoch != curEpoch) || curCfg.BaseURL != obsCfg.BaseURL {
+			completedInventory = false
+			break
+		}
 
-		client, err := a.newClient(obsCfg, proxyURL, "", false)
+		client, err := a.newClient(curCfg, proxyURL, curHostProxy, true)
 		if err != nil {
 			errs = append(errs, fmt.Sprintf("%s: %v", t.authID, err))
 			continue

@@ -98,15 +98,21 @@ func getDirectTransport() *http.Transport {
 	return directTransport
 }
 
-// disableHTTP2 keeps pooled transports on HTTP/1.1 keep-alive so POST bodies
-// are never buffered ahead of HTTP/2 flow-control send credit or retried by
-// Go's HTTP/2 transport below our pre-attempt eligibility guard.
+// disableHTTP2 keeps pooled transports on HTTP/1.1 keep-alive (including TLS
+// ALPN advertisement) so HTTPS servers never negotiate h2 and POST bodies are
+// never buffered ahead of HTTP/2 flow-control credit or retried internally.
 func disableHTTP2(tr *http.Transport) {
 	if tr == nil {
 		return
 	}
 	tr.ForceAttemptHTTP2 = false
 	tr.TLSNextProto = make(map[string]func(authority string, c *tls.Conn) http.RoundTripper)
+	if tr.TLSClientConfig == nil {
+		tr.TLSClientConfig = &tls.Config{MinVersion: tls.VersionTLS12}
+	} else {
+		tr.TLSClientConfig = tr.TLSClientConfig.Clone()
+	}
+	tr.TLSClientConfig.NextProtos = []string{"http/1.1"}
 }
 
 func getProxyTransport(proxyURL string) (*http.Transport, error) {
