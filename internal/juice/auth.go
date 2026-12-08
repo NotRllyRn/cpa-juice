@@ -84,12 +84,24 @@ func ParseStoredAuth(raw []byte) (StoredAuth, bool, error) {
 	if len(raw) == 0 {
 		return StoredAuth{}, false, nil
 	}
-	var auth StoredAuth
-	if err := json.Unmarshal(raw, &auth); err != nil {
+	var envelope map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &envelope); err != nil {
 		return StoredAuth{}, false, nil
 	}
-	if !strings.EqualFold(strings.TrimSpace(auth.Type), ProviderID) {
+	rawType, hasType := envelope["type"]
+	if !hasType {
 		return StoredAuth{}, false, nil
+	}
+	var authType string
+	if err := json.Unmarshal(rawType, &authType); err != nil {
+		return StoredAuth{}, false, nil
+	}
+	if !strings.EqualFold(strings.TrimSpace(authType), ProviderID) {
+		return StoredAuth{}, false, nil
+	}
+	var auth StoredAuth
+	if err := json.Unmarshal(raw, &auth); err != nil {
+		return StoredAuth{}, true, fmt.Errorf("invalid juice auth JSON: %w", err)
 	}
 	key, err := ValidateAPIKey(auth.APIKey)
 	if err != nil {

@@ -78,6 +78,21 @@ func (a *application) isOperational() (juice.Config, string, bool) {
 	return a.cfg, "", true
 }
 
+func (a *application) operationalWithEpoch() (juice.Config, uint64, string, bool) {
+	a.mu.RLock()
+	defer a.mu.RUnlock()
+	if !a.hasValidConfig {
+		if a.configErr != "" {
+			return a.cfg, 0, "cpa-juice configuration invalid: " + a.configErr, false
+		}
+		return a.cfg, 0, "cpa-juice plugin is not configured", false
+	}
+	if !a.cfg.Enabled {
+		return a.cfg, 0, "cpa-juice plugin is disabled", false
+	}
+	return a.cfg, a.tracker.Epoch(), "", true
+}
+
 // recordHostSummary updates cached host proxy (including clears to "") and auth-dir.
 func (a *application) recordHostSummary(host pluginapi.HostConfigSummary) {
 	a.mu.Lock()
@@ -515,10 +530,18 @@ func (a *application) handleAuthRefresh(raw []byte) []byte {
 	prefix := juice.SanitizeKeyPrefix(apiKey)
 	cfg, fence, matched := a.tracker.BeginObservation(req.AuthID, fp, a.now())
 	if !matched && a.verifyCommittedKey(req.AuthID, fp) {
-		if adoptedCfg, adoptedFence, adopted := a.tracker.AdoptKeyWithFence(req.AuthID, fp, fence, a.now()); adopted {
+		if adoptedCfg, adoptedFence, adopted := a.tracker.AdoptVerifiedKey(req.AuthID, fp, fence, a.now()); adopted {
 			cfg = adoptedCfg
 			fence = adoptedFence
+			matched = true
 		}
+	}
+	if !matched {
+		return errorEnvelope(&pluginabi.Error{
+			Code:       pluginabi.ErrorCodeRequestScoped,
+			Message:    "auth refresh superseded by newer or deleted credential",
+			HTTPStatus: http.StatusConflict,
+		})
 	}
 	_ = cfgGate
 
@@ -542,10 +565,10 @@ func (a *application) handleAuthRefresh(raw []byte) []byte {
 		return errorEnvelope(juice.MapErrorToPluginError(err, cfg, false))
 	}
 	st, accepted := a.tracker.RecordAccount(req.AuthID, snap.Auth.Name, prefix, fp, snap, fence, a.now())
-	if !accepted {
+	if !accepted && !a.tracker.IsCurrentKey(req.AuthID, fp) {
 		return errorEnvelope(&pluginabi.Error{
 			Code:       pluginabi.ErrorCodeRequestScoped,
-			Message:    "auth refresh superseded by newer credential state",
+			Message:    "auth refresh superseded by newer or deleted credential",
 			HTTPStatus: http.StatusConflict,
 		})
 	}
@@ -603,7 +626,7 @@ func (a *application) handleModelsForAuth(raw []byte) []byte {
 		cfg, fence, matched := a.tracker.BeginObservation(req.AuthID, fp, a.now())
 		rotated := false
 		if !matched && a.verifyCommittedKey(req.AuthID, fp) {
-			if adoptedCfg, adoptedFence, adopted := a.tracker.AdoptKeyWithFence(req.AuthID, fp, fence, a.now()); adopted {
+			if adoptedCfg, adoptedFence, adopted := a.tracker.AdoptVerifiedKey(req.AuthID, fp, fence, a.now()); adopted {
 				cfg = adoptedCfg
 				fence = adoptedFence
 				matched = true
@@ -783,7 +806,7 @@ func (a *application) handleExecutorExecute(raw []byte) []byte {
 	if !matched {
 		adopted := false
 		if a.verifyCommittedKey(req.AuthID, fp) {
-			if adoptedCfg, adoptedFence, ok := a.tracker.AdoptKeyWithFence(req.AuthID, fp, fence, a.now()); ok {
+			if adoptedCfg, adoptedFence, ok := a.tracker.AdoptVerifiedKey(req.AuthID, fp, fence, a.now()); ok {
 				cfg = adoptedCfg
 				fence = adoptedFence
 				adopted = true
@@ -976,7 +999,7 @@ func (a *application) handleExecutorExecuteStream(raw []byte) []byte {
 	if !matched {
 		adopted := false
 		if a.verifyCommittedKey(req.AuthID, fp) {
-			if adoptedCfg, adoptedFence, ok := a.tracker.AdoptKeyWithFence(req.AuthID, fp, fence, a.now()); ok {
+			if adoptedCfg, adoptedFence, ok := a.tracker.AdoptVerifiedKey(req.AuthID, fp, fence, a.now()); ok {
 				cfg = adoptedCfg
 				fence = adoptedFence
 				adopted = true
@@ -1219,7 +1242,7 @@ func (a *application) handleQuotaFetch(raw []byte) []byte {
 	prefix := juice.SanitizeKeyPrefix(apiKey)
 	cfg, fence, matched := a.tracker.BeginObservation(req.AuthID, fp, a.now())
 	if !matched && a.verifyCommittedKey(req.AuthID, fp) {
-		if adoptedCfg, adoptedFence, adopted := a.tracker.AdoptKeyWithFence(req.AuthID, fp, fence, a.now()); adopted {
+		if adoptedCfg, adoptedFence, adopted := a.tracker.AdoptVerifiedKey(req.AuthID, fp, fence, a.now()); adopted {
 			cfg = adoptedCfg
 			fence = adoptedFence
 		}
@@ -1288,7 +1311,7 @@ func (a *application) handleQuotaReset(raw []byte) []byte {
 	prefix := juice.SanitizeKeyPrefix(apiKey)
 	cfg, fence, matched := a.tracker.BeginObservation(req.AuthID, fp, a.now())
 	if !matched && a.verifyCommittedKey(req.AuthID, fp) {
-		if adoptedCfg, adoptedFence, adopted := a.tracker.AdoptKeyWithFence(req.AuthID, fp, fence, a.now()); adopted {
+		if adoptedCfg, adoptedFence, adopted := a.tracker.AdoptVerifiedKey(req.AuthID, fp, fence, a.now()); adopted {
 			cfg = adoptedCfg
 			fence = adoptedFence
 		}
@@ -1387,7 +1410,7 @@ func (a *application) handleAddAccount(baseCtx context.Context, body []byte) []b
 	a.addMu.Lock()
 	defer a.addMu.Unlock()
 
-	cfg, reason, operational := a.isOperational()
+	cfg, origEpoch, reason, operational := a.operationalWithEpoch()
 	if !operational {
 		return mgmtJSON(http.StatusServiceUnavailable, map[string]string{"error": reason})
 	}
@@ -1417,7 +1440,6 @@ func (a *application) handleAddAccount(baseCtx context.Context, body []byte) []b
 	ctx, cancel := context.WithTimeout(baseCtx, 20*time.Second)
 	defer cancel()
 
-	origEpoch := a.tracker.Epoch()
 	reqStartedAt := a.now()
 	snap, err := client.GetAccount(ctx, apiKey)
 	if err != nil {
@@ -1545,13 +1567,19 @@ func (a *application) handleAddAccount(baseCtx context.Context, body []byte) []b
 	if chmodErr != nil || writeErr != nil || syncErr != nil || closeErr != nil {
 		return mgmtJSON(http.StatusInternalServerError, map[string]string{"error": "failed to write temporary auth file"})
 	}
-	// Hold a.mu.RLock across the final epoch check and atomic publish so
-	// plugin.reconfigure cannot change base_url between verification and publish.
+	// Hold a.mu.RLock across the final epoch + authDir checks, atomic publish,
+	// and tracker adoption so plugin.reconfigure / auth-dir changes or newer
+	// replacements cannot interleave with publication.
 	a.mu.RLock()
 	if origEpoch != a.tracker.Epoch() {
 		a.mu.RUnlock()
 		return mgmtJSON(http.StatusConflict, map[string]string{"error": "plugin configuration changed while saving account; retry"})
 	}
+	if a.cachedAuthDir != "" && a.cachedAuthDir != authDir {
+		a.mu.RUnlock()
+		return mgmtJSON(http.StatusConflict, map[string]string{"error": "CPA auth directory changed while saving account; retry"})
+	}
+	preFence, _ := a.tracker.BeginRefreshObservation(fileName, 0, a.now())
 	var publishErr error
 	if !input.Replace {
 		publishErr = os.Link(tmpPath, candidatePath)
@@ -1559,6 +1587,15 @@ func (a *application) handleAddAccount(baseCtx context.Context, body []byte) []b
 		publishErr = os.Rename(tmpPath, candidatePath)
 		if publishErr == nil {
 			cleanupTmp = false
+		}
+	}
+	var st juice.AccountState
+	if publishErr == nil {
+		if _, authFence, adopted := a.tracker.AdoptVerifiedKey(fileName, fp, preFence, a.now()); adopted {
+			authFence.Epoch = origEpoch
+			st, _ = a.tracker.RecordAccount(fileName, label, prefix, fp, snap, authFence, a.now())
+		} else {
+			st, _ = a.tracker.Get(fileName, a.now())
 		}
 	}
 	a.mu.RUnlock()
@@ -1574,17 +1611,6 @@ func (a *application) handleAddAccount(baseCtx context.Context, body []byte) []b
 		return mgmtJSON(http.StatusInternalServerError, map[string]string{"error": "failed to replace auth file atomically"})
 	}
 
-	var st juice.AccountState
-	if origEpoch == a.tracker.Epoch() {
-		_, authFence := a.tracker.RecordAuthoritativeKey(fileName, fp, reqStartedAt)
-		writeFence := juice.WriteFence{
-			Epoch:       origEpoch,
-			CredVersion: authFence.CredVersion,
-			PruneSeq:    authFence.PruneSeq,
-			StartedAt:   reqStartedAt,
-		}
-		st, _ = a.tracker.RecordAccount(fileName, label, prefix, fp, snap, writeFence, a.now())
-	}
 	return mgmtJSON(http.StatusCreated, map[string]any{
 		"file":    fileName,
 		"path":    candidatePath,

@@ -197,15 +197,36 @@ func (t *Tracker) RecordAuthoritativeKey(authID, fingerprint string, now time.Ti
 	}
 }
 
+// IsCurrentKey reports whether authID is currently tracked with the given key fingerprint.
+func (t *Tracker) IsCurrentKey(authID, fingerprint string) bool {
+	t.mu.RLock()
+	defer t.mu.RUnlock()
+	rec, ok := t.accounts[authID]
+	if !ok {
+		return false
+	}
+	return fingerprint != "" && rec.keyFingerprint == fingerprint
+}
+
 // BeginObservation captures (Config, WriteFence) for an execution or quota read.
 // Unlike RecordAuthoritativeKey, it does NOT undo a rotation when a delayed
-// caller arrives holding an older fingerprint (returning matched=false instead,
-// while still capturing the current CredVersion/PruneSeq so callers can safely
-// verify and call AdoptKeyWithFence).
+// caller arrives holding an older fingerprint, and does NOT resurrect a pruned
+// tombstoned account without host-inventory verification.
 func (t *Tracker) BeginObservation(authID, fingerprint string, now time.Time) (Config, WriteFence, bool) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	rec := t.getOrCreateLocked(authID)
+	rec, exists := t.accounts[authID]
+	if !exists {
+		if tombSeq, deleted := t.tombstones[authID]; deleted {
+			return t.cfg, WriteFence{
+				Epoch:       t.epoch,
+				CredVersion: 0,
+				PruneSeq:    tombSeq - 1,
+				StartedAt:   now,
+			}, false
+		}
+		rec = t.getOrCreateLocked(authID)
+	}
 	if fingerprint != "" {
 		if rec.keyFingerprint == "" {
 			rec.keyFingerprint = fingerprint
@@ -254,6 +275,17 @@ func (t *Tracker) BeginRefreshObservation(authID string, expectedListSeq uint64,
 // superseded by a newer epoch, inventory listing, prune, credential version,
 // or watermark before adopting its fingerprint during reconciliation.
 func (t *Tracker) AdoptKeyWithFence(authID, fingerprint string, preFence WriteFence, now time.Time) (Config, WriteFence, bool) {
+	return t.adoptKeyWithFence(authID, fingerprint, preFence, false, now)
+}
+
+// AdoptVerifiedKey adopts a fingerprint after the caller confirmed it is present
+// in CPA's committed auth store. Unlike AdoptKeyWithFence, it allows recreating
+// a tombstoned authID ONLY if no newer prune occurred since BeginObservation.
+func (t *Tracker) AdoptVerifiedKey(authID, fingerprint string, preFence WriteFence, now time.Time) (Config, WriteFence, bool) {
+	return t.adoptKeyWithFence(authID, fingerprint, preFence, true, now)
+}
+
+func (t *Tracker) adoptKeyWithFence(authID, fingerprint string, preFence WriteFence, allowRecreateTombstone bool, now time.Time) (Config, WriteFence, bool) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	if preFence.Epoch != 0 && preFence.Epoch != t.epoch {
@@ -263,7 +295,13 @@ func (t *Tracker) AdoptKeyWithFence(authID, fingerprint string, preFence WriteFe
 		return t.cfg, WriteFence{}, false
 	}
 	if t.isFencedByPruneLocked(authID, preFence) {
-		return t.cfg, WriteFence{}, false
+		// Allow recreating a tombstoned authID ONLY when the caller verified it
+		// is committed in CPA AND no newer prune happened since the tombstone was observed.
+		_, exists := t.accounts[authID]
+		tombSeq, deleted := t.tombstones[authID]
+		if !allowRecreateTombstone || exists || !deleted || preFence.PruneSeq != tombSeq-1 || t.pruneSeq != tombSeq {
+			return t.cfg, WriteFence{}, false
+		}
 	}
 	rec := t.getOrCreateLocked(authID)
 	if preFence.CredVersion == 0 && rec.keyFingerprint != "" && rec.keyFingerprint != fingerprint {

@@ -588,3 +588,103 @@ func TestRound8ParsePreserveFieldsStaleRefreshRejectAndAdoptListSeq(t *testing.T
 		t.Fatalf("expected 409 Conflict for stale auth.refresh, got ok=%v err=%+v", refEnv.OK, refEnv.Error)
 	}
 }
+
+func TestRound9MalformedParseDeletedRPCAndConcurrentQuotaRefresh(t *testing.T) {
+	// 1. Malformed Juice credential {"type":"juice","api_key":123} must return 400 error (NOT Handled:false).
+	a := newApplication(func(method string, payload any, dst any) error { return nil })
+	defer a.stop()
+	malEnv := callApp(t, a, pluginabi.MethodAuthParse, pluginapi.AuthParseRequest{
+		FileName: "bad.json",
+		Provider: "juice",
+		RawJSON:  []byte(`{"type":"juice","api_key":123}`),
+	})
+	if malEnv.OK || malEnv.Error == nil || malEnv.Error.HTTPStatus != http.StatusBadRequest {
+		t.Fatalf("expected 400 error for malformed juice JSON with non-string api_key, got ok=%v err=%+v", malEnv.OK, malEnv.Error)
+	}
+
+	// 2. Delayed auth.refresh for a pruned/deleted wallet must return 409 and NOT resurrect it in pool totals.
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"jsonrpc":"2.0","id":1,"result":{"structuredContent":{"auth":{"type":"api_key","id":"k1","name":"del","prefix":"ms_live_del"},"enabled":true,"active_jobs":0,"limits":{"max_active_jobs":12},"credits":{"available_usd":3,"balance_usd":3,"held_usd":0,"in_flight_designs":0,"estimated_per_design_usd":0.6,"designs_left":5,"billing_exempt":false}}}}`))
+	}))
+	defer srv.Close()
+
+	aDel := newApplication(func(method string, payload any, dst any) error {
+		if method == pluginabi.MethodHostAuthList {
+			return json.Unmarshal([]byte(`{"files":[]}`), dst)
+		}
+		return nil
+	})
+	defer aDel.stop()
+	_ = callApp(t, aDel, pluginabi.MethodPluginRegister, map[string]any{
+		"schema_version": pluginabi.SchemaVersion,
+		"config_yaml":    []byte("enabled: true\nbase_url: " + srv.URL + "\n"),
+	})
+	// Track then prune deleted.json.
+	_, fDel, _ := aDel.tracker.BeginObservation("deleted.json", juice.KeyFingerprint("ms_live_deleted_key_123456"), time.Now())
+	maxJobs := 12
+	aDel.tracker.RecordAccount("deleted.json", "del", "ms_live_del...", juice.KeyFingerprint("ms_live_deleted_key_123456"), juice.AccountSnapshot{
+		Enabled: true, Limits: juice.AccountLimits{MaxActiveJobs: &maxJobs},
+		Credits: juice.AccountCredits{AvailableUSD: 3, BalanceUSD: 3, EstimatedPerDesignUSD: 0.6, DesignsLeft: 5},
+	}, fDel, time.Now())
+	inv, seq, _ := aDel.tracker.BeginInventorySnapshot()
+	aDel.tracker.Prune(map[string]struct{}{}, inv, seq)
+	// Now deliver delayed auth.refresh for deleted.json.
+	delRef := callApp(t, aDel, pluginabi.MethodAuthRefresh, pluginapi.AuthRefreshRequest{
+		AuthID:       "deleted.json",
+		AuthProvider: "juice",
+		StorageJSON:  []byte(`{"type":"juice","api_key":"ms_live_deleted_key_123456"}`),
+	})
+	if delRef.OK || delRef.Error == nil || delRef.Error.HTTPStatus != http.StatusConflict {
+		t.Fatalf("expected 409 for deleted wallet auth.refresh, got ok=%v err=%+v", delRef.OK, delRef.Error)
+	}
+	if sum := aDel.tracker.Summary(time.Now()); sum.TotalAccounts != 0 {
+		t.Fatalf("delayed auth.refresh resurrected deleted wallet: %+v", sum)
+	}
+
+	// 3. Concurrent quota.fetch advancing watermark for the SAME healthy key must NOT cause auth.refresh to fail with 409!
+	inRefresh := make(chan struct{})
+	releaseRefresh := make(chan struct{})
+	var reqCount atomic.Int32
+	srvConc := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		n := reqCount.Add(1)
+		if n == 1 {
+			close(inRefresh)
+			<-releaseRefresh
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"jsonrpc":"2.0","id":1,"result":{"structuredContent":{"auth":{"type":"api_key","id":"k_ok","name":"ok","prefix":"ms_live_ok"},"enabled":true,"active_jobs":0,"limits":{"max_active_jobs":12},"credits":{"available_usd":3,"balance_usd":3,"held_usd":0,"in_flight_designs":0,"estimated_per_design_usd":0.6,"designs_left":5,"billing_exempt":false}}}}`))
+	}))
+	defer srvConc.Close()
+
+	aConc := newApplication(func(method string, payload any, dst any) error { return nil })
+	defer aConc.stop()
+	_ = callApp(t, aConc, pluginabi.MethodPluginRegister, map[string]any{
+		"schema_version": pluginabi.SchemaVersion,
+		"config_yaml":    []byte("enabled: true\nbase_url: " + srvConc.URL + "\n"),
+	})
+	storage := []byte(`{"type":"juice","api_key":"ms_live_healthy_key_123456"}`)
+	refDone := make(chan pluginabi.Envelope, 1)
+	go func() {
+		refDone <- callApp(t, aConc, pluginabi.MethodAuthRefresh, pluginapi.AuthRefreshRequest{
+			AuthID:       "healthy.json",
+			AuthProvider: "juice",
+			StorageJSON:  storage,
+		})
+	}()
+	<-inRefresh
+	// Complete quota.fetch for the same key while auth.refresh is in flight.
+	qEnv := callApp(t, aConc, pluginabi.MethodQuotaFetch, pluginapi.QuotaFetchRequest{
+		AuthID:      "healthy.json",
+		Provider:    "juice",
+		StorageJSON: storage,
+	})
+	if !qEnv.OK {
+		t.Fatalf("quota.fetch failed: %+v", qEnv.Error)
+	}
+	close(releaseRefresh)
+	rEnv := <-refDone
+	if !rEnv.OK {
+		t.Fatalf("concurrent quota.fetch caused healthy auth.refresh to fail: %+v", rEnv.Error)
+	}
+}
