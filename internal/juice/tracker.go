@@ -58,6 +58,7 @@ type accountRecord struct {
 	pendingRegistrationUntil time.Time // grace window after handleAddAccount before CPA watcher ingests file
 	needsReconcile           bool      // true after ambiguous create/snapshot overlap until a fresh RecordAccount arrives
 	prunedPending            bool      // removed/disabled in CPA while an in-flight reservation finishes; excluded from Summary
+	prunedAtSeq              uint64    // pruneSeq at which prunedPending was set; fences pre-prune writes
 	reservations             map[string]*reservationEntry
 }
 
@@ -382,6 +383,7 @@ func (t *Tracker) adoptKeyWithFence(authID, fingerprint string, preFence WriteFe
 		rec.serverCooldownUntil = time.Time{}
 		rec.needsReconcile = false
 		rec.prunedPending = false
+		rec.prunedAtSeq = 0
 		rec.watermark = now
 		rec.state = AccountState{
 			AuthID: authID,
@@ -391,11 +393,13 @@ func (t *Tracker) adoptKeyWithFence(authID, fingerprint string, preFence WriteFe
 	} else if fingerprint != "" && rec.keyFingerprint == "" {
 		rec.keyFingerprint = fingerprint
 		rec.prunedPending = false
+		rec.prunedAtSeq = 0
 		if now.After(rec.watermark) {
 			rec.watermark = now
 		}
 	} else {
 		rec.prunedPending = false
+		rec.prunedAtSeq = 0
 	}
 	return t.cfg, WriteFence{
 		Epoch:       t.epoch,
@@ -442,6 +446,7 @@ func (t *Tracker) RecordAccount(authID, label, keyPrefix, fingerprint string, sn
 	rec.lastVerifiedAt = startedAt
 	rec.needsReconcile = false
 	rec.prunedPending = false
+	rec.prunedAtSeq = 0
 
 	st := &rec.state
 	if label != "" {
@@ -939,35 +944,42 @@ func (t *Tracker) Prune(knownIDs map[string]struct{}, expectedInventoryVersion, 
 		return
 	}
 	var deleted []string
+	var pendingPrune []*accountRecord
 	for id, rec := range t.accounts {
 		if _, ok := knownIDs[id]; ok {
 			rec.pendingRegistrationUntil = time.Time{}
 			rec.prunedPending = false
-			continue
-		}
-		if t.activeReservationsForVersionLocked(rec) > 0 {
-			rec.prunedPending = true
+			rec.prunedAtSeq = 0
 			continue
 		}
 		if !rec.pendingRegistrationUntil.IsZero() && now.Before(rec.pendingRegistrationUntil) {
 			continue
 		}
-		// Never prune an account that received a newer verified observation after
-		// this inventory listing started (e.g. recreated & refreshed after transient ENOENT).
-		// Provisional adoptions during reconciliation do not update lastVerifiedAt.
+		// Never prune (or mark prunedPending) an account that received a newer
+		// verified observation after this inventory listing started.
 		if !rec.lastVerifiedAt.IsZero() && rec.lastVerifiedAt.After(now) {
+			continue
+		}
+		if t.activeReservationsForVersionLocked(rec) > 0 {
+			pendingPrune = append(pendingPrune, rec)
 			continue
 		}
 		deleted = append(deleted, id)
 	}
-	if len(deleted) > 0 {
+	if len(deleted) > 0 || len(pendingPrune) > 0 {
 		t.pruneSeq++
-		if t.tombstones == nil {
-			t.tombstones = make(map[string]uint64)
+		for _, rec := range pendingPrune {
+			rec.prunedPending = true
+			rec.prunedAtSeq = t.pruneSeq
 		}
-		for _, id := range deleted {
-			delete(t.accounts, id)
-			t.tombstones[id] = t.pruneSeq
+		if len(deleted) > 0 {
+			if t.tombstones == nil {
+				t.tombstones = make(map[string]uint64)
+			}
+			for _, id := range deleted {
+				delete(t.accounts, id)
+				t.tombstones[id] = t.pruneSeq
+			}
 		}
 	}
 }
@@ -1305,6 +1317,9 @@ func (t *Tracker) Summary(now time.Time) PoolSummary {
 
 func (t *Tracker) isFencedByPruneLocked(authID string, fence WriteFence) bool {
 	if rec, ok := t.accounts[authID]; ok {
+		if rec.prunedPending && fence.PruneSeq < rec.prunedAtSeq {
+			return true
+		}
 		return fence.PruneSeq < rec.bornAtPruneSeq
 	}
 	if tombSeq, ok := t.tombstones[authID]; ok {

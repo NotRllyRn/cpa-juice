@@ -1604,13 +1604,21 @@ func (a *application) handleQuotaFetch(raw []byte) []byte {
 	defer cancel()
 
 	snap, err := client.GetAccount(ctx, apiKey)
-	if trackInPool {
-		// Re-check disabled/deleted/rotated state after GetAccount so a credential
-		// disabled, deleted, or rotated in flight never mutates pool totals.
+	if a.host != nil {
+		// Always re-check committed key identity & disabled state after GetAccount
+		// (even for initially disabled reads) so a key rotation or deletion in
+		// flight never returns the previous key's balance or mutates pool totals.
 		postStatus := a.inspectCommittedKey(req.AuthID, fp)
+		if postStatus == committedAuthKeyMismatch || postStatus == committedAuthDisabledMismatch {
+			return errorEnvelope(&pluginabi.Error{
+				Code:       pluginabi.ErrorCodeRequestScoped,
+				Message:    "quota fetch superseded by configuration or credential change; retry",
+				HTTPStatus: http.StatusConflict,
+			})
+		}
 		if postStatus == committedAuthDisabled {
 			trackInPool = false
-		} else if a.host != nil && postStatus != committedAuthActive && !(postStatus == committedAuthNotFound && a.tracker.IsPendingRegistration(req.AuthID, a.now())) {
+		} else if postStatus != committedAuthActive && !(postStatus == committedAuthNotFound && a.tracker.IsPendingRegistration(req.AuthID, a.now())) {
 			return errorEnvelope(&pluginabi.Error{
 				Code:       pluginabi.ErrorCodeRequestScoped,
 				Message:    "quota fetch superseded by configuration or credential change; retry",
@@ -2204,7 +2212,7 @@ func (a *application) refreshAllAccounts(baseCtx context.Context) (int, []string
 			delete(known, t.authID)
 			continue
 		}
-		if postStatus == committedAuthKeyMismatch {
+		if postStatus == committedAuthKeyMismatch || postStatus == committedAuthUnreadable {
 			continue
 		}
 		if strings.TrimSpace(t.entry.Path) != "" {
@@ -2295,6 +2303,7 @@ const (
 	committedAuthDisabled
 	committedAuthDisabledMismatch
 	committedAuthKeyMismatch
+	committedAuthUnreadable
 )
 
 // inspectCommittedKey checks CPA's committed auth store for authID and compares
@@ -2307,7 +2316,7 @@ func (a *application) inspectCommittedKey(authID, fingerprint string) committedA
 		Files []pluginapi.HostAuthFileEntry `json:"files"`
 	}
 	if err := a.host(pluginabi.MethodHostAuthList, struct{}{}, &listResp); err != nil {
-		return committedAuthNotFound
+		return committedAuthUnreadable
 	}
 	for _, f := range listResp.Files {
 		if !strings.EqualFold(f.Provider, juice.ProviderID) && !strings.EqualFold(f.Type, juice.ProviderID) {
@@ -2325,7 +2334,10 @@ func (a *application) inspectCommittedKey(authID, fingerprint string) committedA
 			if f.Disabled {
 				return committedAuthDisabled
 			}
-			return committedAuthNotFound
+			if os.IsNotExist(err) {
+				return committedAuthNotFound
+			}
+			return committedAuthUnreadable
 		}
 		k, _, err := juice.ExtractAPIKey(rawJSON)
 		if err != nil {

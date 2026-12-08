@@ -1947,4 +1947,79 @@ func TestRound17PlaygroundSlotMidPostDebitDupNullLegacyProxyAndRollbackResume(t 
 	if qR32.OK {
 		t.Fatal("quota.fetch returned key A's balance after credential was replaced by disabled key B")
 	}
+
+	// Round 33 regressions:
+	// 1. Pre-prune RecordAccount must NOT clear prunedPending, and stalled old Prune must NOT re-mark a freshly re-enabled wallet.
+	trR33 := juice.NewTracker(juice.DefaultConfig())
+	t33 := time.Now()
+	_, f33Init, _ := trR33.BeginObservation("r33.json", "fp-33", t33)
+	trR33.RecordAccount("r33.json", "r33", "ms_live_33", "fp-33", juice.AccountSnapshot{
+		Enabled: true,
+		Credits: juice.AccountCredits{AvailableUSD: 3, BalanceUSD: 3, EstimatedPerDesignUSD: 0.6, DesignsLeft: 5},
+	}, f33Init, t33)
+	if !trR33.TryReserve("r33.json", "job-1", f33Init, t33.Add(time.Second)) {
+		t.Fatal("expected TryReserve to succeed")
+	}
+	// Capture pre-prune fence, then prune (marks prunedPending + bumps pruneSeq).
+	_, fPrePrune, _ := trR33.PeekObservation("r33.json", "fp-33", t33.Add(2*time.Second))
+	ep33a, ls33a, _ := trR33.BeginInventorySnapshot()
+	trR33.Prune(map[string]struct{}{}, ep33a, ls33a, t33.Add(3*time.Second))
+	if _, ok := trR33.RecordAccount("r33.json", "r33", "ms_live_33", "fp-33", juice.AccountSnapshot{
+		Enabled: true,
+		Credits: juice.AccountCredits{AvailableUSD: 3, BalanceUSD: 3, EstimatedPerDesignUSD: 0.6, DesignsLeft: 5},
+	}, fPrePrune, t33.Add(4*time.Second)); ok {
+		t.Fatal("pre-prune RecordAccount cleared prunedPending")
+	}
+	if sum := trR33.Summary(t33.Add(4 * time.Second)); sum.TotalAccounts != 0 {
+		t.Fatalf("pre-prune write restored disabled wallet to Summary: %+v", sum)
+	}
+	// Reverse direction: start old inventory snapshot at t+5s, then re-enable & RecordAccount at t+6s,
+	// then run old Prune(t+5s): freshness check must protect it from prunedPending!
+	ep33b, ls33b, _ := trR33.BeginInventorySnapshot()
+	_, fPostRe, _ := trR33.PeekObservation("r33.json", "fp-33", t33.Add(6*time.Second))
+	if _, ok := trR33.RecordAccount("r33.json", "r33", "ms_live_33", "fp-33", juice.AccountSnapshot{
+		Enabled: true,
+		Credits: juice.AccountCredits{AvailableUSD: 3, BalanceUSD: 3, EstimatedPerDesignUSD: 0.6, DesignsLeft: 5},
+	}, fPostRe, t33.Add(6*time.Second)); !ok {
+		t.Fatal("expected post-prune re-enabled RecordAccount to succeed")
+	}
+	trR33.Prune(map[string]struct{}{}, ep33b, ls33b, t33.Add(5*time.Second))
+	trR33.ReleaseReservation("r33.json", "job-1", f33Init, t33.Add(7*time.Second))
+	if sum := trR33.Summary(t33.Add(7 * time.Second)); sum.TotalAccounts != 1 {
+		t.Fatalf("stalled old Prune marked re-enabled wallet prunedPending and deleted it on release: %+v", sum)
+	}
+
+	// 2. quota.fetch starting on disabled key A must still return 409 if A is replaced by key B during GetAccount.
+	var swappedFromDisabledA atomic.Bool
+	srvDisSwap := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		swappedFromDisabledA.Store(true)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"jsonrpc":"2.0","id":1,"result":{"structuredContent":{"auth":{"type":"api_key","id":"k_da","name":"da","prefix":"ms_live_da"},"enabled":true,"active_jobs":0,"limits":{"max_active_jobs":12},"credits":{"available_usd":6,"balance_usd":6,"held_usd":0,"in_flight_designs":0,"estimated_per_design_usd":0.6,"designs_left":10,"billing_exempt":false}}}}`))
+	}))
+	defer srvDisSwap.Close()
+	aDisSwap := newApplication(func(method string, payload any, dst any) error {
+		switch method {
+		case pluginabi.MethodHostAuthList:
+			return json.Unmarshal([]byte(`{"files":[{"id":"dis-swap.json","name":"dis-swap.json","provider":"juice","type":"juice","disabled":true}]}`), dst)
+		case pluginabi.MethodHostAuthGet:
+			if swappedFromDisabledA.Load() {
+				return json.Unmarshal([]byte(`{"json":{"type":"juice","api_key":"ms_live_key_B_swapped_123"}}`), dst)
+			}
+			return json.Unmarshal([]byte(`{"json":{"type":"juice","api_key":"ms_live_key_A_disabled_12"}}`), dst)
+		}
+		return nil
+	})
+	defer aDisSwap.stop()
+	_ = callApp(t, aDisSwap, pluginabi.MethodPluginRegister, map[string]any{
+		"schema_version": pluginabi.SchemaVersion,
+		"config_yaml":    []byte("enabled: true\nbase_url: " + srvDisSwap.URL + "\n"),
+	})
+	qDisSwap := callApp(t, aDisSwap, pluginabi.MethodQuotaFetch, pluginapi.QuotaFetchRequest{
+		AuthID:      "dis-swap.json",
+		Provider:    "juice",
+		StorageJSON: []byte(`{"type":"juice","api_key":"ms_live_key_A_disabled_12"}`),
+	})
+	if qDisSwap.OK {
+		t.Fatal("quota.fetch on initially disabled key A returned A's balance after key was swapped to B")
+	}
 }
