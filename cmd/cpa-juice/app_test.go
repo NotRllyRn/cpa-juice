@@ -2152,14 +2152,17 @@ func TestRound17PlaygroundSlotMidPostDebitDupNullLegacyProxyAndRollbackResume(t 
 
 	// 2. Disabled wallet within 15s registration grace must be pruned immediately by refreshAllAccounts.
 	aDisGrace := newApplication(func(method string, payload any, dst any) error {
-		if method == pluginabi.MethodHostAuthList {
+		switch method {
+		case pluginabi.MethodHostAuthList:
 			return json.Unmarshal([]byte(`{"files":[{"id":"dis-grace.json","name":"dis-grace.json","provider":"juice","type":"juice","disabled":true}]}`), dst)
+		case pluginabi.MethodHostAuthGet:
+			return json.Unmarshal([]byte(`{"json":{"type":"juice","api_key":"ms_live_dis_grace_key_1234","disabled":true}}`), dst)
 		}
 		return nil
 	})
 	defer aDisGrace.stop()
-	_, fDG35, _ := aDisGrace.tracker.BeginObservation("dis-grace.json", "fp-dg35", time.Now())
-	aDisGrace.tracker.RecordAccount("dis-grace.json", "dg", "ms_live_dg", "fp-dg35", juice.AccountSnapshot{
+	_, fDG35, _ := aDisGrace.tracker.BeginObservation("dis-grace.json", juice.KeyFingerprint("ms_live_dis_grace_key_1234"), time.Now())
+	aDisGrace.tracker.RecordAccount("dis-grace.json", "dg", "ms_live_dg", juice.KeyFingerprint("ms_live_dis_grace_key_1234"), juice.AccountSnapshot{
 		Enabled: true,
 		Credits: juice.AccountCredits{AvailableUSD: 3, BalanceUSD: 3, EstimatedPerDesignUSD: 0.6, DesignsLeft: 5},
 	}, fDG35, time.Now())
@@ -2207,13 +2210,15 @@ func TestRound17PlaygroundSlotMidPostDebitDupNullLegacyProxyAndRollbackResume(t 
 		t.Fatalf("disabled credential reached POST /v1/generations: ok=%v calls=%d", execDis.OK, genCalls.Load())
 	}
 
-	// 2. Stale pre-watcher disabled entry (old key K1) must NOT clear registration grace of replacement key K2.
+	// 2. Stale pre-watcher disabled entry (disk already overwritten with enabled replacement K2) must NOT clear K2's registration grace.
+	repDir := t.TempDir()
+	repPath := filepath.Join(repDir, "rep.json")
+	if err := os.WriteFile(repPath, []byte(`{"type":"juice","api_key":"ms_live_new_replace_k2_123"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
 	aRepGrace := newApplication(func(method string, payload any, dst any) error {
-		switch method {
-		case pluginabi.MethodHostAuthList:
-			return json.Unmarshal([]byte(`{"files":[{"id":"rep.json","name":"rep.json","provider":"juice","type":"juice","disabled":true}]}`), dst)
-		case pluginabi.MethodHostAuthGet:
-			return json.Unmarshal([]byte(`{"json":{"type":"juice","api_key":"ms_live_old_disabled_k1_12"}}`), dst)
+		if method == pluginabi.MethodHostAuthList {
+			return json.Unmarshal([]byte(`{"files":[{"id":"rep.json","name":"rep.json","path":`+mustJSONString(repPath)+`,"provider":"juice","type":"juice","disabled":true}]}`), dst)
 		}
 		return nil
 	})
@@ -2229,18 +2234,66 @@ func TestRound17PlaygroundSlotMidPostDebitDupNullLegacyProxyAndRollbackResume(t 
 		t.Fatalf("stale disabled entry cleared replacement key's registration grace: %+v", sum)
 	}
 
-	// 3. plugin.reconfigure must clear cachedAuthDir so POST /accounts cannot write into an old auth-dir before model.static updates it.
-	aAuthDir := newApplication(func(method string, payload any, dst any) error { return nil })
+	// 3. plugin.reconfigure must block POST /accounts until model.static refreshes HostConfigSummary, even if host.auth.list still has old paths.
+	oldDir := t.TempDir()
+	oldFile := filepath.Join(oldDir, "existing.json")
+	if err := os.WriteFile(oldFile, []byte(`{"type":"juice","api_key":"ms_live_existing_old_dir_1"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	aAuthDir := newApplication(func(method string, payload any, dst any) error {
+		if method == pluginabi.MethodHostAuthList {
+			return json.Unmarshal([]byte(`{"files":[{"id":"existing.json","name":"existing.json","path":`+mustJSONString(oldFile)+`,"provider":"juice","type":"juice","disabled":false}]}`), dst)
+		}
+		return nil
+	})
 	defer aAuthDir.stop()
 	_ = callApp(t, aAuthDir, pluginabi.MethodModelStatic, pluginapi.StaticModelRequest{
-		Host: pluginapi.HostConfigSummary{AuthDir: t.TempDir()},
+		Host: pluginapi.HostConfigSummary{AuthDir: oldDir},
 	})
 	_ = callApp(t, aAuthDir, pluginabi.MethodPluginReconfigure, map[string]any{
 		"schema_version": pluginabi.SchemaVersion,
-		"config_yaml":    []byte("enabled: true\n"),
+		"config_yaml":    []byte("enabled: true\nbase_url: " + srvDis.URL + "\n"),
 	})
-	if _, cachedDir := aAuthDir.getCachedHostInfo(); cachedDir != "" {
-		t.Fatalf("plugin.reconfigure retained stale cachedAuthDir: %q", cachedDir)
+	if _, cachedDir := aAuthDir.getCachedHostInfo(); cachedDir != "" || !aAuthDir.isAwaitingHostSummary() {
+		t.Fatalf("plugin.reconfigure did not mark awaitingHostSummary: cachedDir=%q awaiting=%v", cachedDir, aAuthDir.isAwaitingHostSummary())
+	}
+	addBlocked := callApp(t, aAuthDir, pluginabi.MethodManagementHandle, pluginapi.ManagementRequest{
+		Method: http.MethodPost,
+		Path:   "/v0/management/cpa-juice/accounts",
+		Body:   []byte(`{"api_key":"ms_live_new_after_reload_1"}`),
+	})
+	var mrBlocked pluginapi.ManagementResponse
+	_ = json.Unmarshal(addBlocked.Result, &mrBlocked)
+	if mrBlocked.StatusCode != http.StatusServiceUnavailable {
+		t.Fatalf("expected 503 while awaiting HostConfigSummary after reconfigure, got %d: %s", mrBlocked.StatusCode, string(mrBlocked.Body))
+	}
+
+	// 4. Round 37 regression: on-disk disabled:true (before CPA watcher updates f.Disabled) must block executor.execute.
+	diskDisDir := t.TempDir()
+	diskDisPath := filepath.Join(diskDisDir, "disk-dis.json")
+	if err := os.WriteFile(diskDisPath, []byte(`{"type":"juice","api_key":"ms_live_disk_dis_key_12345","disabled":true}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	aDiskDis := newApplication(func(method string, payload any, dst any) error {
+		if method == pluginabi.MethodHostAuthList {
+			return json.Unmarshal([]byte(`{"files":[{"id":"disk-dis.json","name":"disk-dis.json","path":`+mustJSONString(diskDisPath)+`,"provider":"juice","type":"juice","disabled":false}]}`), dst)
+		}
+		return nil
+	})
+	defer aDiskDis.stop()
+	_ = callApp(t, aDiskDis, pluginabi.MethodPluginRegister, map[string]any{
+		"schema_version": pluginabi.SchemaVersion,
+		"config_yaml":    []byte("enabled: true\nbase_url: " + srvNoBill.URL + "\n"),
+	})
+	execDiskDis := callApp(t, aDiskDis, pluginabi.MethodExecutorExecute, map[string]any{
+		"AuthID":          "disk-dis.json",
+		"AuthProvider":    "juice",
+		"Model":           "juice-1",
+		"OriginalRequest": []byte(`{"model":"juice-1","messages":[{"role":"user","content":"Make a page"}]}`),
+		"StorageJSON":     []byte(`{"type":"juice","api_key":"ms_live_disk_dis_key_12345"}`),
+	})
+	if execDiskDis.OK || genCalls.Load() != 0 {
+		t.Fatalf("disk-disabled credential reached POST /v1/generations: ok=%v calls=%d", execDiskDis.OK, genCalls.Load())
 	}
 }
 

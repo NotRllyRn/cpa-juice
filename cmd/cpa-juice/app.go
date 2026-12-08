@@ -37,10 +37,11 @@ type application struct {
 	addMu            sync.Mutex // serializes POST /v0/management/cpa-juice/accounts
 	cfg              juice.Config
 	configErr        string
-	hasValidConfig   bool
-	cachedHostProxy  string
-	cachedAuthDir    string
-	stopping         bool
+	hasValidConfig      bool
+	cachedHostProxy     string
+	cachedAuthDir       string
+	awaitingHostSummary bool
+	stopping            bool
 	reconcilerActive bool
 	reconcilerWake   chan struct{}
 	tracker          *juice.Tracker
@@ -108,7 +109,14 @@ func (a *application) recordHostSummary(host pluginapi.HostConfigSummary) {
 	if authDir := strings.TrimSpace(host.AuthDir); authDir != "" {
 		a.cachedAuthDir = authDir
 	}
+	a.awaitingHostSummary = false
 	a.mu.Unlock()
+}
+
+func (a *application) isAwaitingHostSummary() bool {
+	a.mu.RLock()
+	defer a.mu.RUnlock()
+	return a.awaitingHostSummary
 }
 
 func (a *application) getCachedHostInfo() (proxyURL, authDir string) {
@@ -186,9 +194,10 @@ func (a *application) configure(raw []byte, reconfigure bool) {
 	a.hasValidConfig = true
 	a.stopping = false
 	if reconfigure {
-		// Invalidate cached auth-dir across hot reloads until model.static or
-		// live host.auth.list confirms the active directory.
+		// Invalidate cached auth-dir across hot reloads until model.static
+		// delivers the fresh HostConfigSummary.
 		a.cachedAuthDir = ""
+		a.awaitingHostSummary = true
 	}
 	a.tracker.UpdateConfig(cfg, "")
 	if !prevValid || (cfg.Enabled && !prevEnabled) || cfg.QuotaCacheTTL() != prevTTL {
@@ -1962,6 +1971,11 @@ func (a *application) handleAddAccount(baseCtx context.Context, body []byte) []b
 		return mgmtJSON(http.StatusServiceUnavailable, map[string]string{"error": "unable to inspect existing auth files: " + err.Error()})
 	}
 
+	if a.isAwaitingHostSummary() {
+		return mgmtJSON(http.StatusServiceUnavailable, map[string]string{
+			"error": "CPA auth directory refresh in progress after reload; retry",
+		})
+	}
 	_, cachedDir := a.getCachedHostInfo()
 	normCachedDir := normalizeDirPath(cachedDir)
 	var liveAuthDir string
@@ -2114,7 +2128,7 @@ func (a *application) handleAddAccount(baseCtx context.Context, body []byte) []b
 		a.mu.RUnlock()
 		return mgmtJSON(http.StatusConflict, map[string]string{"error": "plugin configuration changed while saving account; retry"})
 	}
-	if a.cachedAuthDir != "" && normalizeDirPath(a.cachedAuthDir) != authDir {
+	if a.awaitingHostSummary || (a.cachedAuthDir != "" && normalizeDirPath(a.cachedAuthDir) != authDir) {
 		a.mu.RUnlock()
 		return mgmtJSON(http.StatusConflict, map[string]string{"error": "CPA auth directory changed while saving account; retry"})
 	}
@@ -2214,19 +2228,15 @@ func (a *application) refreshAllAccounts(baseCtx context.Context) (int, []string
 			authID = f.Name
 		}
 		if f.Disabled {
-			// Clear post-add registration grace only if CPA's in-memory disabled
-			// credential matches the currently tracked key (not a newer replacement
-			// written to disk via POST /accounts replace=true awaiting watcher sync).
+			// Clear post-add registration grace only when the bounded regular-file
+			// read confirms the auth file itself is disabled (not a freshly written
+			// enabled replacement from POST /accounts replace=true awaiting watcher
+			// sync, and never calling CPA's unbounded os.ReadFile on a FIFO path).
 			if authID != "" {
-				var getResp pluginapi.HostAuthGetResponse
-				if err := a.host(pluginabi.MethodHostAuthGet, pluginapi.HostAuthGetRequest{AuthIndex: f.AuthIndex}, &getResp); err == nil && len(getResp.JSON) > 0 {
-					if k, _, kErr := juice.ExtractAPIKey(getResp.JSON); kErr == nil {
-						a.tracker.ClearPendingRegistrationIfFingerprint(authID, juice.KeyFingerprint(k))
-					} else {
-						a.tracker.ClearPendingRegistration(authID)
+				if rawJSON, err := a.readAuthJSON(f); err == nil {
+					if parsed, isJuice, pErr := juice.ParseStoredAuth(rawJSON); pErr == nil && isJuice && parsed.Disabled {
+						a.tracker.ClearPendingRegistrationIfFingerprint(authID, juice.KeyFingerprint(parsed.APIKey))
 					}
-				} else {
-					a.tracker.ClearPendingRegistration(authID)
 				}
 			}
 			continue
@@ -2419,20 +2429,21 @@ func (a *application) inspectCommittedKey(authID, fingerprint string) committedA
 			}
 			return committedAuthUnreadable
 		}
-		k, _, err := juice.ExtractAPIKey(rawJSON)
-		if err != nil {
+		parsed, isJuice, err := juice.ParseStoredAuth(rawJSON)
+		if err != nil || !isJuice {
 			if f.Disabled {
 				return committedAuthDisabledMismatch
 			}
 			return committedAuthKeyMismatch
 		}
-		if juice.KeyFingerprint(k) != fingerprint {
-			if f.Disabled {
+		disabled := f.Disabled || parsed.Disabled
+		if juice.KeyFingerprint(parsed.APIKey) != fingerprint {
+			if disabled {
 				return committedAuthDisabledMismatch
 			}
 			return committedAuthKeyMismatch
 		}
-		if f.Disabled {
+		if disabled {
 			return committedAuthDisabled
 		}
 		return committedAuthActive
