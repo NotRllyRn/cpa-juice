@@ -30,6 +30,7 @@ var (
 type Config struct {
 	Enabled                  bool   `yaml:"enabled"`
 	Priority                 int    `yaml:"priority"` // CPA-injected runtime plugin priority
+	Store                    any    `yaml:"store"`    // CPA-owned plugin store metadata block
 	BaseURL                  string `yaml:"base_url"`
 	ProxyURL                 string `yaml:"proxy_url"`
 	RoutingStrategy          string `yaml:"routing_strategy"`
@@ -77,11 +78,9 @@ func (c Config) HeldCooldown() time.Duration {
 	return time.Duration(c.HeldCooldownSeconds) * time.Second
 }
 
-// ParseConfig strictly parses either the full CPA config YAML (reading
-// plugins.configs.cpa-juice or plugins.configs.juice, plus top-level proxy-url)
-// or a CPA-injected plugin-scoped YAML block (including CPA-owned `enabled` and
-// `priority` fields). Unknown Juice fields, malformed trailing YAML, scalar
-// plugins.configs, or explicit null plugin blocks are rejected.
+// ParseConfig strictly parses either a plugin-scoped YAML block (including
+// CPA-owned `enabled`, `priority`, and `store` fields) or a full CPA root YAML
+// containing `plugins.configs.cpa-juice` / `plugins.configs.juice`.
 func ParseConfig(raw []byte) (Config, error) {
 	cfg := DefaultConfig()
 	if len(strings.TrimSpace(string(raw))) == 0 {
@@ -109,18 +108,19 @@ func ParseConfig(raw []byte) (Config, error) {
 		return Config{}, fmt.Errorf("%w: root config must be a YAML mapping", ErrInvalidConfig)
 	}
 
-	if proxyNode, ok := mappingLookup(top, "proxy-url"); ok && proxyNode.Kind == yaml.ScalarNode && proxyNode.Tag != "!!null" {
-		p := strings.TrimSpace(proxyNode.Value)
-		if p != "" {
-			if _, err := ValidateProxyURL(p); err == nil {
-				cfg.GlobalProxyURL = p
-			}
-		}
-	}
-
-	sectionNode, err := extractPluginNode(top)
+	sectionNode, isFullCPA, err := extractPluginNode(top)
 	if err != nil {
 		return Config{}, err
+	}
+	if isFullCPA {
+		if proxyNode, ok := mappingLookup(top, "proxy-url"); ok && proxyNode.Kind == yaml.ScalarNode && proxyNode.Tag != "!!null" {
+			p := strings.TrimSpace(proxyNode.Value)
+			if p != "" {
+				if _, err := ValidateProxyURL(p); err == nil {
+					cfg.GlobalProxyURL = p
+				}
+			}
+		}
 	}
 	if sectionNode != nil {
 		if err := decodeStrictConfigNode(sectionNode, &cfg); err != nil {
@@ -134,38 +134,39 @@ func ParseConfig(raw []byte) (Config, error) {
 	return cfg, nil
 }
 
-func extractPluginNode(top *yaml.Node) (*yaml.Node, error) {
+func extractPluginNode(top *yaml.Node) (*yaml.Node, bool, error) {
 	if pluginsNode, ok := mappingLookup(top, "plugins"); ok {
 		if pluginsNode.Kind == yaml.ScalarNode && pluginsNode.Tag == "!!null" {
-			return nil, nil
+			return nil, true, nil
 		}
 		if pluginsNode.Kind != yaml.MappingNode {
-			return nil, fmt.Errorf("%w: plugins must be a YAML mapping", ErrInvalidConfig)
+			return nil, true, fmt.Errorf("%w: plugins must be a YAML mapping", ErrInvalidConfig)
 		}
 		configsNode, hasConfigs := mappingLookup(pluginsNode, "configs")
 		if !hasConfigs || (configsNode.Kind == yaml.ScalarNode && configsNode.Tag == "!!null") {
-			return nil, nil
+			return nil, true, nil
 		}
 		if configsNode.Kind != yaml.MappingNode {
-			return nil, fmt.Errorf("%w: plugins.configs must be a YAML mapping", ErrInvalidConfig)
+			return nil, true, fmt.Errorf("%w: plugins.configs must be a YAML mapping", ErrInvalidConfig)
 		}
 		for _, key := range []string{"cpa-juice", "juice"} {
 			if valNode, ok := mappingLookup(configsNode, key); ok {
 				if valNode.Kind != yaml.MappingNode {
-					return nil, fmt.Errorf("%w: plugins.configs.%s must be a YAML mapping", ErrInvalidConfig, key)
+					return nil, true, fmt.Errorf("%w: plugins.configs.%s must be a YAML mapping", ErrInvalidConfig, key)
 				}
-				return valNode, nil
+				return valNode, true, nil
 			}
 		}
-		return nil, nil
+		return nil, true, nil
 	}
 
-	for _, cpaKey := range []string{"port", "host", "auth-dir", "api-keys", "remote-management", "proxy-url"} {
+	// Only treat as full CPA root config when unambiguous CPA root keys are present.
+	for _, cpaKey := range []string{"remote-management", "auth-dir", "api-keys"} {
 		if _, ok := mappingLookup(top, cpaKey); ok {
-			return nil, nil
+			return nil, true, nil
 		}
 	}
-	return top, nil
+	return top, false, nil
 }
 
 func decodeStrictConfigNode(node *yaml.Node, cfg *Config) error {

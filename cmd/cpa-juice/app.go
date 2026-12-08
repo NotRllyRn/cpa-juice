@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"math"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -79,17 +78,11 @@ func (a *application) isOperational() (juice.Config, string, bool) {
 	return a.cfg, "", true
 }
 
+// recordHostSummary updates cached host proxy (including clears to "") and auth-dir.
 func (a *application) recordHostSummary(host pluginapi.HostConfigSummary) {
-	proxy := strings.TrimSpace(host.ProxyURL)
-	authDir := strings.TrimSpace(host.AuthDir)
-	if proxy == "" && authDir == "" {
-		return
-	}
 	a.mu.Lock()
-	if proxy != "" {
-		a.cachedHostProxy = proxy
-	}
-	if authDir != "" {
+	a.cachedHostProxy = strings.TrimSpace(host.ProxyURL)
+	if authDir := strings.TrimSpace(host.AuthDir); authDir != "" {
 		a.cachedAuthDir = authDir
 	}
 	a.mu.Unlock()
@@ -115,11 +108,6 @@ func (a *application) endWork() {
 	a.wg.Done()
 }
 
-// configure parses and applies plugin configuration.
-// On invalid reconfigure, the previous valid configuration is preserved so CPA
-// keeps routes and models online while recording configErr in status.
-// On invalid initial register, the plugin fails closed (hasValidConfig=false,
-// Enabled=false) so no handler sends credentials upstream.
 func (a *application) configure(raw []byte, reconfigure bool) {
 	var req struct {
 		ConfigYAML    []byte `json:"config_yaml"`
@@ -238,7 +226,6 @@ func (a *application) newClient(cfg juice.Config, authProxy, reqHostProxy string
 	return juice.NewClientWithProxy(cfg.BaseURL, effectiveProxy)
 }
 
-// isHostCallbackAlive probes whether CPA's caller request context is still open.
 func (a *application) isHostCallbackAlive(hostCallbackID string) bool {
 	if strings.TrimSpace(hostCallbackID) == "" || a.host == nil {
 		return true
@@ -268,15 +255,16 @@ func (a *application) isHostCallbackAlive(hostCallbackID string) bool {
 }
 
 // startDisconnectWatcher polls CPA's callback liveness while ctx is active and
-// immediately cancels ctx on caller disconnect so active create/poll/HTML HTTP
-// I/O is interrupted without waiting for the current poll to return.
+// returns a stopAndWait function that joins the watcher goroutine on teardown.
 func (a *application) startDisconnectWatcher(ctx context.Context, cancel context.CancelFunc, hostCallbackID string) func() {
 	if strings.TrimSpace(hostCallbackID) == "" || a.host == nil {
 		return func() {}
 	}
-	done := make(chan struct{})
+	stopCh := make(chan struct{})
+	watcherDone := make(chan struct{})
 	var stopOnce sync.Once
 	go func() {
+		defer close(watcherDone)
 		defer func() {
 			_ = recover()
 		}()
@@ -286,7 +274,7 @@ func (a *application) startDisconnectWatcher(ctx context.Context, cancel context
 			select {
 			case <-ctx.Done():
 				return
-			case <-done:
+			case <-stopCh:
 				return
 			case <-ticker.C:
 				if !a.isHostCallbackAlive(hostCallbackID) {
@@ -297,7 +285,8 @@ func (a *application) startDisconnectWatcher(ctx context.Context, cancel context
 		}
 	}()
 	return func() {
-		stopOnce.Do(func() { close(done) })
+		stopOnce.Do(func() { close(stopCh) })
+		<-watcherDone
 	}
 }
 
@@ -342,6 +331,10 @@ func (a *application) handle(method string, raw []byte) []byte {
 			Models:   staticJuiceModels(),
 		})
 	case pluginabi.MethodModelStatic:
+		var req pluginapi.StaticModelRequest
+		if len(raw) > 0 && json.Unmarshal(raw, &req) == nil {
+			a.recordHostSummary(req.Host)
+		}
 		return okEnvelope(pluginapi.ModelResponse{
 			Provider: juice.ProviderID,
 			Models:   staticJuiceModels(),
@@ -480,7 +473,8 @@ func (a *application) handleAuthRefresh(raw []byte) []byte {
 	}
 	defer a.endWork()
 
-	if _, reason, operational := a.isOperational(); !operational {
+	cfgGate, reason, operational := a.isOperational()
+	if !operational {
 		return errorEnvelope(&pluginabi.Error{
 			Code:       pluginabi.ErrorCodeRequestScoped,
 			Message:    reason,
@@ -515,6 +509,7 @@ func (a *application) handleAuthRefresh(raw []byte) []byte {
 	fp := juice.KeyFingerprint(apiKey)
 	prefix := juice.SanitizeKeyPrefix(apiKey)
 	cfg, fence := a.tracker.BeginObservation(req.AuthID, fp, a.now())
+	_ = cfgGate
 
 	client, err := a.newClient(cfg, proxyURL, req.Host.ProxyURL)
 	if err != nil {
@@ -535,7 +530,7 @@ func (a *application) handleAuthRefresh(raw []byte) []byte {
 		}
 		return errorEnvelope(juice.MapErrorToPluginError(err, cfg, false))
 	}
-	st := a.tracker.RecordAccount(req.AuthID, snap.Auth.Name, prefix, fp, snap, fence, a.now())
+	st, _ := a.tracker.RecordAccount(req.AuthID, snap.Auth.Name, prefix, fp, snap, fence, a.now())
 	meta := map[string]any{
 		"key_prefix":    st.KeyPrefix,
 		"balance_usd":   st.BalanceUSD,
@@ -572,7 +567,6 @@ func (a *application) handleModelsForAuth(raw []byte) []byte {
 	if err := validateJuiceProvider(req.AuthProvider); err != nil {
 		return okEnvelope(pluginapi.ModelResponse{Provider: req.AuthProvider})
 	}
-	// Do not send credentials upstream when configuration is invalid or disabled.
 	if _, _, operational := a.isOperational(); !operational {
 		return okEnvelope(pluginapi.ModelResponse{
 			Provider: juice.ProviderID,
@@ -588,7 +582,7 @@ func (a *application) handleModelsForAuth(raw []byte) []byte {
 			defer cancel()
 			if a.tracker.ShouldRefresh(req.AuthID, a.now()) {
 				if snap, err := client.GetAccount(ctx, apiKey); err == nil {
-					a.tracker.RecordAccount(req.AuthID, snap.Auth.Name, prefix, fp, snap, fence, a.now())
+					_, _ = a.tracker.RecordAccount(req.AuthID, snap.Auth.Name, prefix, fp, snap, fence, a.now())
 				} else {
 					var apiErr *juice.APIError
 					if errors.As(err, &apiErr) {
@@ -643,8 +637,6 @@ func (a *application) handleSchedulerPick(raw []byte) []byte {
 		if status == http.StatusTooManyRequests {
 			errType = "rate_limit_error"
 		}
-		// Return a valid JSON OpenAI error body so CPA's handler preserves our
-		// machine-readable code (e.g. "juice_pool_exhausted") verbatim.
 		jsonBody, _ := json.Marshal(map[string]any{
 			"error": map[string]any{
 				"message": pick.RejectReason,
@@ -696,7 +688,8 @@ func (a *application) handleExecutorExecute(raw []byte) []byte {
 		})
 	}
 
-	if _, reason, operational := a.isOperational(); !operational {
+	_, reason, operational := a.isOperational()
+	if !operational {
 		return errorEnvelope(&pluginabi.Error{
 			Code:       pluginabi.ErrorCodeRequestScoped,
 			Message:    reason,
@@ -729,8 +722,16 @@ func (a *application) handleExecutorExecute(raw []byte) []byte {
 	fp := juice.KeyFingerprint(apiKey)
 	prefix := juice.SanitizeKeyPrefix(apiKey)
 	cfg, fence := a.tracker.BeginObservation(req.AuthID, fp, a.now())
+	if !cfg.Enabled {
+		return errorEnvelope(&pluginabi.Error{
+			Code:       pluginabi.ErrorCodeRequestScoped,
+			Message:    "cpa-juice plugin is disabled",
+			HTTPStatus: http.StatusServiceUnavailable,
+		})
+	}
 
-	client, err := a.newClient(cfg, proxyURL, "")
+	effectiveProxy := a.resolveProxyURL(cfg, proxyURL, "")
+	client, err := juice.NewClientWithProxy(cfg.BaseURL, effectiveProxy)
 	if err != nil {
 		return errorEnvelope(&pluginabi.Error{
 			Code:       pluginabi.ErrorCodeRequestScoped,
@@ -740,7 +741,7 @@ func (a *application) handleExecutorExecute(raw []byte) []byte {
 	}
 
 	resID := juice.NewIdempotencyKey()
-	if !a.tracker.TryReserve(req.AuthID, resID, a.now()) {
+	if !a.tracker.TryReserve(req.AuthID, resID, fence, a.now()) {
 		return errorEnvelope(&pluginabi.Error{
 			Code:              pluginabi.ErrorCodeTransientRateLimit,
 			Message:           "selected Juice account has no remaining unreserved capacity",
@@ -748,9 +749,12 @@ func (a *application) handleExecutorExecute(raw []byte) []byte {
 			RetryAfterSeconds: 2,
 		})
 	}
-	defer a.tracker.ReleaseReservation(req.AuthID, resID, a.now())
+	defer func() {
+		a.tracker.ReleaseReservation(req.AuthID, resID, fence, a.now())
+	}()
 
-	ctx, cancel := context.WithTimeout(baseCtx, cfg.MaxWait())
+	deadline := a.now().Add(cfg.MaxWait())
+	ctx, cancel := context.WithDeadline(baseCtx, deadline)
 	defer cancel()
 
 	if !a.isHostCallbackAlive(req.HostCallbackID) {
@@ -776,12 +780,18 @@ func (a *application) handleExecutorExecute(raw []byte) []byte {
 		var apiErr *juice.APIError
 		if errors.As(err, &apiErr) {
 			a.tracker.RecordAPIError(req.AuthID, fp, apiErr, fence, a.now())
+			if apiErr.HTTPStatus == http.StatusPaymentRequired && apiErr.Code == "INSUFFICIENT_FUNDS" {
+				held, _, _, _ := juice.ClassifyInsufficientFunds(apiErr.Details)
+				if !held && !a.tracker.HasAnyOtherEligible(req.AuthID, a.now()) {
+					return errorEnvelope(juice.PoolExhaustedPluginError(""))
+				}
+			}
 		}
 		return errorEnvelope(juice.MapErrorToPluginError(err, cfg, false))
 	}
 
-	a.tracker.MarkReservationAccepted(req.AuthID, resID, a.now())
-	defer a.refreshAccountAsync(cfg, fence, req.AuthID, apiKey, proxyURL, prefix, fp)
+	a.tracker.MarkReservationAccepted(req.AuthID, resID, fence, a.now())
+	defer a.refreshAccountAsync(cfg, fence, req.AuthID, apiKey, effectiveProxy, prefix, fp)
 
 	gen, err = client.WaitForGeneration(ctx, apiKey, gen, cfg.PollInterval(), cfg.MaxWait(), nil)
 	if err != nil {
@@ -849,7 +859,8 @@ func (a *application) handleExecutorExecuteStream(raw []byte) []byte {
 		})
 	}
 
-	if _, reason, operational := a.isOperational(); !operational {
+	_, reason, operational := a.isOperational()
+	if !operational {
 		return errorEnvelope(&pluginabi.Error{
 			Code:       pluginabi.ErrorCodeRequestScoped,
 			Message:    reason,
@@ -882,8 +893,16 @@ func (a *application) handleExecutorExecuteStream(raw []byte) []byte {
 	fp := juice.KeyFingerprint(apiKey)
 	prefix := juice.SanitizeKeyPrefix(apiKey)
 	cfg, fence := a.tracker.BeginObservation(req.AuthID, fp, a.now())
+	if !cfg.Enabled {
+		return errorEnvelope(&pluginabi.Error{
+			Code:       pluginabi.ErrorCodeRequestScoped,
+			Message:    "cpa-juice plugin is disabled",
+			HTTPStatus: http.StatusServiceUnavailable,
+		})
+	}
 
-	client, err := a.newClient(cfg, proxyURL, "")
+	effectiveProxy := a.resolveProxyURL(cfg, proxyURL, "")
+	client, err := juice.NewClientWithProxy(cfg.BaseURL, effectiveProxy)
 	if err != nil {
 		return errorEnvelope(&pluginabi.Error{
 			Code:       pluginabi.ErrorCodeRequestScoped,
@@ -892,8 +911,16 @@ func (a *application) handleExecutorExecuteStream(raw []byte) []byte {
 		})
 	}
 
+	if !a.isHostCallbackAlive(req.HostCallbackID) {
+		return errorEnvelope(&pluginabi.Error{
+			Code:       pluginabi.ErrorCodeConnectionLifecycle,
+			Message:    "request canceled",
+			HTTPStatus: 499,
+		})
+	}
+
 	resID := juice.NewIdempotencyKey()
-	if !a.tracker.TryReserve(req.AuthID, resID, a.now()) {
+	if !a.tracker.TryReserve(req.AuthID, resID, fence, a.now()) {
 		return errorEnvelope(&pluginabi.Error{
 			Code:              pluginabi.ErrorCodeTransientRateLimit,
 			Message:           "selected Juice account has no remaining unreserved capacity",
@@ -904,11 +931,17 @@ func (a *application) handleExecutorExecuteStream(raw []byte) []byte {
 	transferredReservation := false
 	defer func() {
 		if !transferredReservation {
-			a.tracker.ReleaseReservation(req.AuthID, resID, a.now())
+			a.tracker.ReleaseReservation(req.AuthID, resID, fence, a.now())
 		}
 	}()
 
-	createCtx, createCancel := context.WithTimeout(baseCtx, 30*time.Second)
+	// Share ONE generation deadline across create + poll + HTML.
+	sharedDeadline := a.now().Add(cfg.MaxWait())
+	createDeadline := a.now().Add(30 * time.Second)
+	if sharedDeadline.Before(createDeadline) {
+		createDeadline = sharedDeadline
+	}
+	createCtx, createCancel := context.WithDeadline(baseCtx, createDeadline)
 	defer createCancel()
 	stopCreateWatcher := a.startDisconnectWatcher(createCtx, createCancel, req.HostCallbackID)
 	defer stopCreateWatcher()
@@ -925,10 +958,16 @@ func (a *application) handleExecutorExecuteStream(raw []byte) []byte {
 		var apiErr *juice.APIError
 		if errors.As(err, &apiErr) {
 			a.tracker.RecordAPIError(req.AuthID, fp, apiErr, fence, a.now())
+			if apiErr.HTTPStatus == http.StatusPaymentRequired && apiErr.Code == "INSUFFICIENT_FUNDS" {
+				held, _, _, _ := juice.ClassifyInsufficientFunds(apiErr.Details)
+				if !held && !a.tracker.HasAnyOtherEligible(req.AuthID, a.now()) {
+					return errorEnvelope(juice.PoolExhaustedPluginError(""))
+				}
+			}
 		}
 		return errorEnvelope(juice.MapErrorToPluginError(err, cfg, false))
 	}
-	a.tracker.MarkReservationAccepted(req.AuthID, resID, a.now())
+	a.tracker.MarkReservationAccepted(req.AuthID, resID, fence, a.now())
 
 	workerCtx, workerOK := a.beginWork()
 	if !workerOK {
@@ -944,8 +983,6 @@ func (a *application) handleExecutorExecuteStream(raw []byte) []byte {
 	streamID := req.StreamID
 	hostCallbackID := req.HostCallbackID
 	authID := req.AuthID
-	// Resolve stream model once before the first frame so every SSE frame reports
-	// one consistent model identifier.
 	streamModel := juice.EffectiveModel(gen, params.Model)
 	includeUsage := params.IncludeUsage
 	created := a.now().Unix()
@@ -961,11 +998,11 @@ func (a *application) handleExecutorExecuteStream(raw []byte) []byte {
 					HTTPStatus: http.StatusInternalServerError,
 				})
 			}
-			a.tracker.ReleaseReservation(authID, resID, a.now())
-			a.refreshAccountAsync(cfg, fence, authID, apiKey, proxyURL, prefix, fp)
+			a.tracker.ReleaseReservation(authID, resID, fence, a.now())
+			a.refreshAccountAsync(cfg, fence, authID, apiKey, effectiveProxy, prefix, fp)
 		}()
 
-		streamCtx, cancel := context.WithTimeout(workerCtx, cfg.MaxWait())
+		streamCtx, cancel := context.WithDeadline(workerCtx, sharedDeadline)
 		defer cancel()
 		stopStreamWatcher := a.startDisconnectWatcher(streamCtx, cancel, hostCallbackID)
 		defer stopStreamWatcher()
@@ -1109,7 +1146,7 @@ func (a *application) handleQuotaFetch(raw []byte) []byte {
 		return errorEnvelope(juice.MapErrorToPluginError(err, cfg, false))
 	}
 
-	st := a.tracker.RecordAccount(req.AuthID, snap.Auth.Name, prefix, fp, snap, fence, a.now())
+	st, _ := a.tracker.RecordAccount(req.AuthID, snap.Auth.Name, prefix, fp, snap, fence, a.now())
 	return okEnvelope(buildQuotaResponse(st))
 }
 
@@ -1167,7 +1204,13 @@ func (a *application) handleQuotaReset(raw []byte) []byte {
 		}
 		return okEnvelope(pluginapi.QuotaResetResponse{Success: false, Message: juice.SanitizeMessage(err.Error())})
 	}
-	st := a.tracker.RecordAccount(req.AuthID, snap.Auth.Name, prefix, fp, snap, fence, a.now())
+	st, accepted := a.tracker.RecordAccount(req.AuthID, snap.Auth.Name, prefix, fp, snap, fence, a.now())
+	if !accepted {
+		return okEnvelope(pluginapi.QuotaResetResponse{
+			Success: false,
+			Message: "refresh was superseded by newer account state; retry",
+		})
+	}
 	if st.State != juice.StateAvailable {
 		return okEnvelope(pluginapi.QuotaResetResponse{
 			Success: false,
@@ -1269,6 +1312,7 @@ func (a *application) handleAddAccount(baseCtx context.Context, body []byte) []b
 	ctx, cancel := context.WithTimeout(baseCtx, 20*time.Second)
 	defer cancel()
 
+	reqStartedAt := a.now()
 	snap, err := client.GetAccount(ctx, apiKey)
 	if err != nil {
 		return mgmtJSON(http.StatusBadRequest, map[string]string{"error": "failed to verify Juice API key: " + juice.SanitizeMessage(err.Error())})
@@ -1306,8 +1350,8 @@ func (a *application) handleAddAccount(baseCtx context.Context, body []byte) []b
 					if authID == "" {
 						authID = f.Name
 					}
-					_, fence := a.tracker.BeginObservation(authID, fp, a.now())
-					st := a.tracker.RecordAccount(authID, f.Label, prefix, fp, snap, fence, a.now())
+					_, fence := a.tracker.BeginObservation(authID, fp, reqStartedAt)
+					st, _ := a.tracker.RecordAccount(authID, f.Label, prefix, fp, snap, fence, a.now())
 					return mgmtJSON(http.StatusOK, map[string]any{
 						"file":           f.Name,
 						"path":           f.Path,
@@ -1324,16 +1368,6 @@ func (a *application) handleAddAccount(baseCtx context.Context, body []byte) []b
 		}
 	}
 
-	// Guard against unregistered files already on disk in CPA's auth-dir when replace is false.
-	if !input.Replace && authDir != "" {
-		candidatePath := filepath.Join(authDir, fileName)
-		if _, err := os.Lstat(candidatePath); err == nil {
-			return mgmtJSON(http.StatusConflict, map[string]string{
-				"error": fmt.Sprintf("unregistered file %s already exists on disk; set replace=true to overwrite", fileName),
-			})
-		}
-	}
-
 	stored := juice.StoredAuth{
 		Type:     juice.ProviderID,
 		APIKey:   apiKey,
@@ -1345,20 +1379,58 @@ func (a *application) handleAddAccount(baseCtx context.Context, body []byte) []b
 		return mgmtJSON(http.StatusInternalServerError, map[string]string{"error": "failed to encode auth file"})
 	}
 
-	// Bump inventory version before saving so any concurrent reconciler pass
-	// running on an older listing cannot prune this newly added account.
-	a.tracker.BumpInventoryVersion()
+	// Enforce atomic no-clobber on disk when authDir is known, and reject symlinks/non-regular targets on replace.
+	claimedPath := ""
+	if authDir != "" {
+		candidatePath := filepath.Join(authDir, fileName)
+		if !input.Replace {
+			f, err := os.OpenFile(candidatePath, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+			if err != nil {
+				if os.IsExist(err) {
+					return mgmtJSON(http.StatusConflict, map[string]string{
+						"error": fmt.Sprintf("file %s already exists on disk; set replace=true to overwrite", fileName),
+					})
+				}
+				return mgmtJSON(http.StatusInternalServerError, map[string]string{"error": "failed to claim auth file atomically"})
+			}
+			_, writeErr := f.Write(rawAuth)
+			closeErr := f.Close()
+			if writeErr != nil || closeErr != nil {
+				_ = os.Remove(candidatePath)
+				return mgmtJSON(http.StatusInternalServerError, map[string]string{"error": "failed to write auth file"})
+			}
+			claimedPath = candidatePath
+		} else {
+			if info, err := os.Lstat(candidatePath); err == nil {
+				if !info.Mode().IsRegular() {
+					return mgmtJSON(http.StatusBadRequest, map[string]string{
+						"error": fmt.Sprintf("refusing to replace non-regular target %s", fileName),
+					})
+				}
+			}
+		}
+	} else if !input.Replace {
+		return mgmtJSON(http.StatusServiceUnavailable, map[string]string{
+			"error": "CPA auth directory is not yet known for no-clobber check; retry after startup or set replace=true",
+		})
+	}
+
+	a.tracker.BeginSave()
+	defer a.tracker.EndSave()
 
 	var saveResp pluginapi.HostAuthSaveResponse
 	if err := a.host(pluginabi.MethodHostAuthSave, pluginapi.HostAuthSaveRequest{
 		Name: fileName,
 		JSON: rawAuth,
 	}, &saveResp); err != nil {
+		if claimedPath != "" {
+			_ = os.Remove(claimedPath)
+		}
 		return mgmtJSON(http.StatusBadGateway, map[string]string{"error": "failed to save auth file to CPA: " + err.Error()})
 	}
 
-	_, fence := a.tracker.BeginObservation(fileName, fp, a.now())
-	st := a.tracker.RecordAccount(fileName, label, prefix, fp, snap, fence, a.now())
+	_, fence := a.tracker.BeginObservation(fileName, fp, reqStartedAt)
+	st, _ := a.tracker.RecordAccount(fileName, label, prefix, fp, snap, fence, a.now())
 	return mgmtJSON(http.StatusCreated, map[string]any{
 		"file":    fileName,
 		"path":    saveResp.Path,
@@ -1367,7 +1439,7 @@ func (a *application) handleAddAccount(baseCtx context.Context, body []byte) []b
 }
 
 func (a *application) refreshAllAccounts(baseCtx context.Context) (int, []string) {
-	invVersion := a.tracker.InventoryVersion()
+	invVersion, savesActive := a.tracker.SnapshotInventoryVersion()
 	var listResp struct {
 		Files []pluginapi.HostAuthFileEntry `json:"files"`
 	}
@@ -1405,7 +1477,7 @@ func (a *application) refreshAllAccounts(baseCtx context.Context) (int, []string
 			completedInventory = false
 			break
 		}
-		obsCfg, preFence := a.tracker.BeginObservation(t.authID, "", a.now())
+		_, preFence := a.tracker.BeginObservation(t.authID, "", a.now())
 		var getResp pluginapi.HostAuthGetResponse
 		if err := a.host(pluginabi.MethodHostAuthGet, pluginapi.HostAuthGetRequest{AuthIndex: t.entry.AuthIndex}, &getResp); err != nil {
 			a.tracker.MarkUnknown(t.authID, preFence)
@@ -1420,7 +1492,10 @@ func (a *application) refreshAllAccounts(baseCtx context.Context) (int, []string
 		}
 		fp := juice.KeyFingerprint(apiKey)
 		prefix := juice.SanitizeKeyPrefix(apiKey)
-		obsCfg, fence := a.tracker.BeginObservation(t.authID, fp, a.now())
+		obsCfg, fence, adopted := a.tracker.AdoptKeyWithFence(t.authID, fp, preFence, a.now())
+		if !adopted || !obsCfg.Enabled {
+			continue
+		}
 
 		client, err := a.newClient(obsCfg, proxyURL, "")
 		if err != nil {
@@ -1438,8 +1513,8 @@ func (a *application) refreshAllAccounts(baseCtx context.Context) (int, []string
 			errs = append(errs, fmt.Sprintf("%s: %s", t.authID, juice.SanitizeMessage(err.Error())))
 			continue
 		}
-		st := a.tracker.RecordAccount(t.authID, t.entry.Label, prefix, fp, snap, fence, a.now())
-		if st.State == juice.StateAvailable && strings.TrimSpace(t.entry.AuthIndex) != "" {
+		st, accepted := a.tracker.RecordAccount(t.authID, t.entry.Label, prefix, fp, snap, fence, a.now())
+		if accepted && st.State == juice.StateAvailable && strings.TrimSpace(t.entry.AuthIndex) != "" {
 			if err := a.host(pluginabi.MethodHostRoutingResetCooldown, pluginapi.HostRoutingResetCooldownRequest{
 				AuthIndex: t.entry.AuthIndex,
 			}, nil); err != nil {
@@ -1448,25 +1523,23 @@ func (a *application) refreshAllAccounts(baseCtx context.Context) (int, []string
 		}
 		refreshed++
 	}
-	if completedInventory && baseCtx.Err() == nil {
+	if completedInventory && !savesActive && baseCtx.Err() == nil {
 		a.tracker.Prune(known, invVersion)
 	}
 	return refreshed, errs
 }
 
-// refreshAccountAsync carries the original (cfg, fence) from the execution that
-// ran the job so a delayed post-job refresh can never call BeginObservation with
-// an old key and undo a key rotation or upstream URL change.
-func (a *application) refreshAccountAsync(cfg juice.Config, origFence juice.WriteFence, authID, apiKey, proxyURL, prefix, fp string) {
+func (a *application) refreshAccountAsync(cfg juice.Config, origFence juice.WriteFence, authID, apiKey, effectiveProxy, prefix, fp string) {
 	if authID == "" || apiKey == "" {
+		return
+	}
+	if origFence.Epoch != 0 && origFence.Epoch != a.tracker.Epoch() {
 		return
 	}
 	workerCtx, ok := a.beginWork()
 	if !ok {
 		return
 	}
-	// Preserve origFence.Epoch and origFence.CredVersion while capturing the
-	// post-job request start time.
 	fence := juice.WriteFence{
 		Epoch:       origFence.Epoch,
 		CredVersion: origFence.CredVersion,
@@ -1477,7 +1550,10 @@ func (a *application) refreshAccountAsync(cfg juice.Config, origFence juice.Writ
 		defer func() {
 			_ = recover()
 		}()
-		client, err := a.newClient(cfg, proxyURL, "")
+		if origFence.Epoch != 0 && origFence.Epoch != a.tracker.Epoch() {
+			return
+		}
+		client, err := juice.NewClientWithProxy(cfg.BaseURL, effectiveProxy)
 		if err != nil {
 			return
 		}
@@ -1491,7 +1567,7 @@ func (a *application) refreshAccountAsync(cfg juice.Config, origFence juice.Writ
 			}
 			return
 		}
-		a.tracker.RecordAccount(authID, snap.Auth.Name, prefix, fp, snap, fence, a.now())
+		_, _ = a.tracker.RecordAccount(authID, snap.Auth.Name, prefix, fp, snap, fence, a.now())
 	}()
 }
 
@@ -1541,11 +1617,19 @@ func buildQuotaResponse(st juice.AccountState) pluginapi.QuotaFetchResponse {
 		tier = "Exhausted"
 	}
 
+	// Report actual credit availability without a synthetic wallet-size denominator.
 	creditFraction := 0.0
 	if st.BillingExempt {
 		creditFraction = 1.0
 	} else if st.DesignsLeft > 0 {
-		creditFraction = math.Min(1.0, float64(st.DesignsLeft)/5.0)
+		if st.BalanceUSD > 0 {
+			creditFraction = st.AvailableUSD / st.BalanceUSD
+			if creditFraction > 1.0 {
+				creditFraction = 1.0
+			}
+		} else {
+			creditFraction = 1.0
+		}
 	}
 
 	concurrencyFraction := 1.0
@@ -1578,7 +1662,7 @@ func buildQuotaResponse(st juice.AccountState) pluginapi.QuotaFetchResponse {
 					{
 						Window:            "Balance",
 						RemainingFraction: creditFraction,
-						Description:       fmt.Sprintf("$%.2f available ($%.2f total, $%.2f held) — %d designs left", st.AvailableUSD, st.BalanceUSD, st.HeldUSD, st.DesignsLeft),
+						Description:       fmt.Sprintf("$%.2f available ($%.2f balance, $%.2f held) — %d designs left", st.AvailableUSD, st.BalanceUSD, st.HeldUSD, st.DesignsLeft),
 					},
 				},
 			},

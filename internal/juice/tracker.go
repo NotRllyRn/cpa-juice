@@ -41,14 +41,17 @@ type AccountState struct {
 }
 
 type reservationEntry struct {
-	startedAt  time.Time
-	acceptedAt time.Time // zero while POST /v1/generations is still pending
+	epoch       uint64
+	credVersion uint64
+	startedAt   time.Time
+	acceptedAt  time.Time // zero while POST /v1/generations is still pending
 }
 
 type accountRecord struct {
 	state               AccountState
 	keyFingerprint      string
 	credVersion         uint64
+	watermark           time.Time // unified monotonic watermark across snapshots, errors, invalidations, and releases
 	serverCooldownUntil time.Time
 	reservations        map[string]*reservationEntry
 }
@@ -86,7 +89,7 @@ type PickResult struct {
 }
 
 // WriteFence fences async upstream responses against config/upstream changes,
-// in-place credential rotations, and out-of-order request completion.
+// in-place credential rotations, and out-of-order observation completion.
 type WriteFence struct {
 	Epoch       uint64
 	CredVersion uint64
@@ -99,6 +102,7 @@ type Tracker struct {
 	accounts         map[string]*accountRecord
 	epoch            uint64
 	inventoryVersion uint64
+	savesInFlight    int
 	rrCursor         uint64
 	configError      string
 }
@@ -129,21 +133,38 @@ func (t *Tracker) SetConfigError(configErr string) {
 	t.configError = configErr
 }
 
-func (t *Tracker) InventoryVersion() uint64 {
+func (t *Tracker) Epoch() uint64 {
 	t.mu.RLock()
 	defer t.mu.RUnlock()
-	return t.inventoryVersion
+	return t.epoch
 }
 
-func (t *Tracker) BumpInventoryVersion() {
+// SnapshotInventoryVersion returns the current inventory version and whether any
+// account save is currently in flight.
+func (t *Tracker) SnapshotInventoryVersion() (uint64, bool) {
+	t.mu.RLock()
+	defer t.mu.RUnlock()
+	return t.inventoryVersion, t.savesInFlight > 0
+}
+
+func (t *Tracker) BeginSave() {
 	t.mu.Lock()
 	defer t.mu.Unlock()
+	t.savesInFlight++
+	t.inventoryVersion++
+}
+
+func (t *Tracker) EndSave() {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.savesInFlight > 0 {
+		t.savesInFlight--
+	}
 	t.inventoryVersion++
 }
 
 // BeginObservation atomically synchronizes the credential fingerprint (bumping
-// credVersion on rotation and clearing stale state) and captures (Config, WriteFence)
-// together before network I/O begins.
+// credVersion on rotation and clearing stale state) and captures (Config, WriteFence).
 func (t *Tracker) BeginObservation(authID, fingerprint string, now time.Time) (Config, WriteFence) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
@@ -152,6 +173,7 @@ func (t *Tracker) BeginObservation(authID, fingerprint string, now time.Time) (C
 		rec.credVersion++
 		rec.keyFingerprint = fingerprint
 		rec.serverCooldownUntil = time.Time{}
+		rec.watermark = now
 		rec.state = AccountState{
 			AuthID: authID,
 			Label:  rec.state.Label,
@@ -167,32 +189,70 @@ func (t *Tracker) BeginObservation(authID, fingerprint string, now time.Time) (C
 	}
 }
 
-func (t *Tracker) RecordAccount(authID, label, keyPrefix, fingerprint string, snap AccountSnapshot, fence WriteFence, now time.Time) AccountState {
+// AdoptKeyWithFence validates that a delayed host.auth.get read has not been
+// superseded by a newer epoch, credential version, or watermark before adopting
+// its fingerprint for reconciliation.
+func (t *Tracker) AdoptKeyWithFence(authID, fingerprint string, preFence WriteFence, now time.Time) (Config, WriteFence, bool) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if preFence.Epoch != 0 && preFence.Epoch != t.epoch {
+		return t.cfg, WriteFence{}, false
+	}
+	rec := t.getOrCreateLocked(authID)
+	if preFence.CredVersion != 0 && preFence.CredVersion < rec.credVersion {
+		return t.cfg, WriteFence{}, false
+	}
+	if !preFence.StartedAt.IsZero() && !rec.watermark.IsZero() && preFence.StartedAt.Before(rec.watermark) {
+		return t.cfg, WriteFence{}, false
+	}
+	if fingerprint != "" && rec.keyFingerprint != "" && rec.keyFingerprint != fingerprint {
+		rec.credVersion++
+		rec.keyFingerprint = fingerprint
+		rec.serverCooldownUntil = time.Time{}
+		rec.watermark = now
+		rec.state = AccountState{
+			AuthID: authID,
+			Label:  rec.state.Label,
+			State:  StateUnknown,
+		}
+	} else if fingerprint != "" && rec.keyFingerprint == "" {
+		rec.keyFingerprint = fingerprint
+	}
+	return t.cfg, WriteFence{
+		Epoch:       t.epoch,
+		CredVersion: rec.credVersion,
+		StartedAt:   now,
+	}, true
+}
+
+// RecordAccount records a verified get_account snapshot and returns (state, accepted).
+func (t *Tracker) RecordAccount(authID, label, keyPrefix, fingerprint string, snap AccountSnapshot, fence WriteFence, now time.Time) (AccountState, bool) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 
 	if fence.Epoch != 0 && fence.Epoch != t.epoch {
-		return AccountState{AuthID: authID, State: StateUnknown}
+		return AccountState{AuthID: authID, State: StateUnknown}, false
 	}
 
 	rec := t.getOrCreateLocked(authID)
 	if fence.CredVersion != 0 && fence.CredVersion < rec.credVersion {
-		return t.effectiveStateLocked(rec, now)
+		return t.effectiveStateLocked(rec, now), false
 	}
 	if fingerprint != "" && rec.keyFingerprint != "" && rec.keyFingerprint != fingerprint {
-		return t.effectiveStateLocked(rec, now)
+		return t.effectiveStateLocked(rec, now), false
 	}
 	startedAt := fence.StartedAt
 	if startedAt.IsZero() {
 		startedAt = now
 	}
-	if !rec.state.LastCheckedAt.IsZero() && startedAt.Before(rec.state.LastCheckedAt) {
-		return t.effectiveStateLocked(rec, now)
+	if !rec.watermark.IsZero() && startedAt.Before(rec.watermark) {
+		return t.effectiveStateLocked(rec, now), false
 	}
 
 	if fingerprint != "" {
 		rec.keyFingerprint = fingerprint
 	}
+	rec.watermark = startedAt
 
 	st := &rec.state
 	if label != "" {
@@ -247,9 +307,11 @@ func (t *Tracker) RecordAccount(authID, label, keyPrefix, fingerprint string, sn
 		}
 	}
 
-	return t.effectiveStateLocked(rec, now)
+	return t.effectiveStateLocked(rec, now), true
 }
 
+// RecordAPIError mutates account state ONLY for exact documented status+code pairs
+// and advances the unified watermark when state changes.
 func (t *Tracker) RecordAPIError(authID, fingerprint string, apiErr *APIError, fence WriteFence, now time.Time) {
 	if apiErr == nil {
 		return
@@ -267,8 +329,11 @@ func (t *Tracker) RecordAPIError(authID, fingerprint string, apiErr *APIError, f
 	if fingerprint != "" && rec.keyFingerprint != "" && rec.keyFingerprint != fingerprint {
 		return
 	}
-	// Ignore stale errors from requests started before a newer snapshot was recorded.
-	if !fence.StartedAt.IsZero() && !rec.state.LastCheckedAt.IsZero() && fence.StartedAt.Before(rec.state.LastCheckedAt) {
+	startedAt := fence.StartedAt
+	if startedAt.IsZero() {
+		startedAt = now
+	}
+	if !rec.watermark.IsZero() && startedAt.Before(rec.watermark) {
 		return
 	}
 	if fingerprint != "" {
@@ -276,10 +341,10 @@ func (t *Tracker) RecordAPIError(authID, fingerprint string, apiErr *APIError, f
 	}
 
 	st := &rec.state
-	st.LastError = apiErr.PublicMessage()
-
-	switch apiErr.HTTPStatus {
-	case 402:
+	switch {
+	case apiErr.HTTPStatus == 402 && apiErr.Code == "INSUFFICIENT_FUNDS":
+		rec.watermark = startedAt
+		st.LastError = apiErr.PublicMessage()
 		held, bal, inFlight, est := ClassifyInsufficientFunds(apiErr.Details)
 		if apiErr.Details != nil {
 			if apiErr.Details.BalanceUSD != nil {
@@ -306,7 +371,10 @@ func (t *Tracker) RecordAPIError(authID, fingerprint string, apiErr *APIError, f
 			st.State = StateExhausted
 			st.CooldownUntil = now.Add(t.cfg.ExhaustedCooldown())
 		}
-	case 429:
+
+	case apiErr.HTTPStatus == 429 && apiErr.Code == "TOO_MANY_REQUESTS":
+		rec.watermark = startedAt
+		st.LastError = apiErr.PublicMessage()
 		if apiErr.Details != nil {
 			if apiErr.Details.ActiveJobs != nil {
 				st.ActiveJobs = *apiErr.Details.ActiveJobs
@@ -322,29 +390,37 @@ func (t *Tracker) RecordAPIError(authID, fingerprint string, apiErr *APIError, f
 			rec.serverCooldownUntil = deadline
 		}
 		st.CooldownUntil = rec.serverCooldownUntil
-	case 401:
+
+	case apiErr.HTTPStatus == 401 && apiErr.Code == "UNAUTHORIZED":
+		rec.watermark = startedAt
+		st.LastError = apiErr.PublicMessage()
 		st.State = StateUnauthorized
 		st.CooldownUntil = now.Add(t.cfg.ExhaustedCooldown())
-	case 403:
-		if apiErr.Code == "PLATFORM_ACCESS_DISABLED" {
-			st.Enabled = false
-			st.State = StateDisabled
-			st.CooldownUntil = now.Add(t.cfg.ExhaustedCooldown())
-		}
+
+	case apiErr.HTTPStatus == 403 && apiErr.Code == "PLATFORM_ACCESS_DISABLED":
+		rec.watermark = startedAt
+		st.LastError = apiErr.PublicMessage()
+		st.Enabled = false
+		st.State = StateDisabled
+		st.CooldownUntil = now.Add(t.cfg.ExhaustedCooldown())
 	}
 }
 
-// TryReserve atomically verifies capacity and reserves one execution slot before
-// POST /v1/generations. Unknown and cooldown-expired accounts allow at most 1
-// concurrent probe at a time.
-func (t *Tracker) TryReserve(authID, resID string, now time.Time) bool {
+// TryReserve atomically verifies capacity and reserves one execution slot bound
+// to (fence.Epoch, fence.CredVersion).
+func (t *Tracker) TryReserve(authID, resID string, fence WriteFence, now time.Time) bool {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 
+	if fence.Epoch != 0 && fence.Epoch != t.epoch {
+		return false
+	}
 	rec := t.getOrCreateLocked(authID)
+	if fence.CredVersion != 0 && fence.CredVersion != rec.credVersion {
+		return false
+	}
 	if rec.state.State == StateUnknown || t.isExpiredCooldownLocked(rec, now) {
-		// Limit unknown / cooldown-expired accounts to 1 active probe at a time.
-		if len(rec.reservations) > 0 {
+		if t.activeReservationsForVersionLocked(rec) > 0 {
 			return false
 		}
 	} else {
@@ -363,26 +439,31 @@ func (t *Tracker) TryReserve(authID, resID string, now time.Time) bool {
 	if rec.reservations == nil {
 		rec.reservations = make(map[string]*reservationEntry)
 	}
-	rec.reservations[resID] = &reservationEntry{startedAt: now}
+	rec.reservations[resID] = &reservationEntry{
+		epoch:       t.epoch,
+		credVersion: rec.credVersion,
+		startedAt:   now,
+	}
 	return true
 }
 
-// MarkReservationAccepted records when POST /v1/generations was accepted by Juice
-// so snapshots taken before acceptance never drop the reservation prematurely.
-func (t *Tracker) MarkReservationAccepted(authID, resID string, acceptedAt time.Time) {
+func (t *Tracker) MarkReservationAccepted(authID, resID string, fence WriteFence, acceptedAt time.Time) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
+	if fence.Epoch != 0 && fence.Epoch != t.epoch {
+		return
+	}
 	if rec, ok := t.accounts[authID]; ok {
-		if entry, ok := rec.reservations[resID]; ok {
+		if entry, ok := rec.reservations[resID]; ok && entry.credVersion == rec.credVersion {
 			entry.acceptedAt = acceptedAt
 		}
 	}
 }
 
-// ReleaseReservation releases a local execution slot. If a billable job was
-// accepted and no snapshot started AFTER job completion has arrived yet, it
-// decrements known DesignsLeft by 1 so releasing never restores stale capacity.
-func (t *Tracker) ReleaseReservation(authID, resID string, finishedAt time.Time) {
+// ReleaseReservation releases a local slot. If a billable job was accepted for
+// the current credential version, it debits DesignsLeft and advances watermark
+// to finishedAt so delayed pre-completion snapshots cannot reopen the last slot.
+func (t *Tracker) ReleaseReservation(authID, resID string, fence WriteFence, finishedAt time.Time) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	rec, ok := t.accounts[authID]
@@ -395,6 +476,13 @@ func (t *Tracker) ReleaseReservation(authID, resID string, finishedAt time.Time)
 	}
 	delete(rec.reservations, resID)
 
+	// Never debit a rotated replacement wallet or different upstream epoch.
+	if entry.epoch != t.epoch || entry.credVersion != rec.credVersion {
+		return
+	}
+	if fence.Epoch != 0 && fence.Epoch != t.epoch {
+		return
+	}
 	if !entry.acceptedAt.IsZero() && rec.state.State != StateUnknown && !rec.state.BillingExempt &&
 		(rec.state.LastCheckedAt.IsZero() || !rec.state.LastCheckedAt.After(finishedAt)) {
 		cost := rec.state.EstimatedPerDesignUSD
@@ -406,11 +494,37 @@ func (t *Tracker) ReleaseReservation(authID, resID string, finishedAt time.Time)
 		}
 		rec.state.AvailableUSD = roundCents(math.Max(0, rec.state.AvailableUSD-cost))
 		rec.state.BalanceUSD = roundCents(math.Max(0, rec.state.BalanceUSD-cost))
+		if finishedAt.After(rec.watermark) {
+			rec.watermark = finishedAt
+		}
 		if rec.state.DesignsLeft <= 0 {
 			rec.state.State = StateExhausted
 			rec.state.CooldownUntil = finishedAt.Add(t.cfg.ExhaustedCooldown())
 		}
 	}
+}
+
+// HasAnyOtherEligible reports whether any tracked account other than excludeAuthID
+// is currently eligible (available, unknown, or cooldown-expired).
+func (t *Tracker) HasAnyOtherEligible(excludeAuthID string, now time.Time) bool {
+	t.mu.RLock()
+	defer t.mu.RUnlock()
+	for id, rec := range t.accounts {
+		if id == excludeAuthID {
+			continue
+		}
+		if rec.state.State == StateUnknown || t.isExpiredCooldownLocked(rec, now) {
+			if t.activeReservationsForVersionLocked(rec) == 0 {
+				return true
+			}
+			continue
+		}
+		eff := t.effectiveStateLocked(rec, now)
+		if eff.State == StateAvailable {
+			return true
+		}
+	}
+	return false
 }
 
 func (t *Tracker) MarkUnknown(authID string, fence WriteFence) {
@@ -426,8 +540,11 @@ func (t *Tracker) MarkUnknown(authID string, fence WriteFence) {
 	if fence.CredVersion != 0 && fence.CredVersion < rec.credVersion {
 		return
 	}
-	if !fence.StartedAt.IsZero() && !rec.state.LastCheckedAt.IsZero() && fence.StartedAt.Before(rec.state.LastCheckedAt) {
+	if !fence.StartedAt.IsZero() && !rec.watermark.IsZero() && fence.StartedAt.Before(rec.watermark) {
 		return
+	}
+	if !fence.StartedAt.IsZero() && fence.StartedAt.After(rec.watermark) {
+		rec.watermark = fence.StartedAt
 	}
 	rec.state = AccountState{
 		AuthID: authID,
@@ -458,13 +575,10 @@ func (t *Tracker) Get(authID string, now time.Time) (AccountState, bool) {
 	return t.effectiveStateLocked(rec, now), true
 }
 
-// Prune removes accounts absent from knownIDs only if inventoryVersion has not
-// changed since the inventory was listed (preventing stale refreshes from pruning
-// newly added accounts).
 func (t *Tracker) Prune(knownIDs map[string]struct{}, expectedInventoryVersion uint64) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	if expectedInventoryVersion != 0 && expectedInventoryVersion != t.inventoryVersion {
+	if t.savesInFlight > 0 || (expectedInventoryVersion != 0 && expectedInventoryVersion != t.inventoryVersion) {
 		return
 	}
 	changed := false
@@ -489,6 +603,16 @@ func (t *Tracker) isExpiredCooldownLocked(rec *accountRecord, now time.Time) boo
 		deadline = rec.serverCooldownUntil
 	}
 	return !deadline.IsZero() && !now.Before(deadline)
+}
+
+func (t *Tracker) activeReservationsForVersionLocked(rec *accountRecord) int {
+	n := 0
+	for _, entry := range rec.reservations {
+		if entry.epoch == t.epoch && entry.credVersion == rec.credVersion {
+			n++
+		}
+	}
+	return n
 }
 
 func (t *Tracker) PickCandidate(candidates []Candidate, mixedProviders bool, now time.Time) PickResult {
@@ -532,7 +656,7 @@ func (t *Tracker) PickCandidate(candidates []Candidate, mixedProviders bool, now
 	for _, cand := range candidates {
 		rec, ok := t.accounts[cand.AuthID]
 		if !ok || rec.state.State == StateUnknown {
-			if ok && len(rec.reservations) > 0 {
+			if ok && t.activeReservationsForVersionLocked(rec) > 0 {
 				heldCount++
 				unavailableIDs = append(unavailableIDs, cand.AuthID)
 				continue
@@ -541,7 +665,7 @@ func (t *Tracker) PickCandidate(candidates []Candidate, mixedProviders bool, now
 			continue
 		}
 		if t.isExpiredCooldownLocked(rec, now) {
-			if len(rec.reservations) > 0 {
+			if t.activeReservationsForVersionLocked(rec) > 0 {
 				heldCount++
 				unavailableIDs = append(unavailableIDs, cand.AuthID)
 				continue
@@ -630,15 +754,18 @@ func (t *Tracker) PickCandidate(candidates []Candidate, mixedProviders bool, now
 
 func (t *Tracker) effectiveStateLocked(rec *accountRecord, now time.Time) AccountState {
 	eff := rec.state
-	// Count every pending-create reservation (acceptedAt.IsZero()) plus any accepted
-	// reservation whose POST was accepted at or after the last upstream snapshot started.
 	uncounted := 0
+	activeCount := 0
 	for _, entry := range rec.reservations {
+		if entry.epoch != t.epoch || entry.credVersion != rec.credVersion {
+			continue
+		}
+		activeCount++
 		if entry.acceptedAt.IsZero() || rec.state.LastCheckedAt.IsZero() || !entry.acceptedAt.Before(rec.state.LastCheckedAt) {
 			uncounted++
 		}
 	}
-	eff.LocalReservations = len(rec.reservations)
+	eff.LocalReservations = activeCount
 
 	if !eff.CooldownUntil.IsZero() && !now.Before(eff.CooldownUntil) {
 		eff.CooldownUntil = time.Time{}
@@ -685,6 +812,9 @@ func (t *Tracker) selectReadyLocked(ready []AccountState) AccountState {
 			if ready[i].BillingExempt != ready[j].BillingExempt {
 				return ready[i].BillingExempt
 			}
+			if ready[i].AvailableUSD != ready[j].AvailableUSD {
+				return ready[i].AvailableUSD > ready[j].AvailableUSD
+			}
 			if ready[i].DesignsLeft != ready[j].DesignsLeft {
 				return ready[i].DesignsLeft > ready[j].DesignsLeft
 			}
@@ -703,6 +833,9 @@ func (t *Tracker) selectReadyLocked(ready []AccountState) AccountState {
 		sort.Slice(ready, func(i, j int) bool {
 			if ready[i].BillingExempt != ready[j].BillingExempt {
 				return !ready[i].BillingExempt
+			}
+			if ready[i].AvailableUSD != ready[j].AvailableUSD {
+				return ready[i].AvailableUSD < ready[j].AvailableUSD
 			}
 			if ready[i].DesignsLeft != ready[j].DesignsLeft {
 				return ready[i].DesignsLeft < ready[j].DesignsLeft

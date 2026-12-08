@@ -7,12 +7,16 @@ import (
 	"errors"
 	"fmt"
 	"path/filepath"
+	"regexp"
 	"strings"
 
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/proxyutil"
 )
 
 const ProviderID = "juice"
+
+// TryJuice Platform API keys follow the documented ms_live_<token> format.
+var apiKeyPattern = regexp.MustCompile(`^ms_live_[A-Za-z0-9_-]{8,240}$`)
 
 type StoredAuth struct {
 	Type     string `json:"type"`
@@ -27,11 +31,8 @@ func ValidateAPIKey(key string) (string, error) {
 	if key == "" {
 		return "", errors.New("api_key is required")
 	}
-	if len(key) < 12 || len(key) > 256 {
-		return "", errors.New("api_key length is invalid")
-	}
-	if strings.ContainsAny(key, " \t\r\n") {
-		return "", errors.New("api_key must not contain whitespace")
+	if !apiKeyPattern.MatchString(key) {
+		return "", errors.New("api_key must match documented TryJuice format (ms_live_...)")
 	}
 	return key, nil
 }
@@ -105,8 +106,8 @@ func ParseStoredAuth(raw []byte) (StoredAuth, bool, error) {
 	return auth, true, nil
 }
 
-// ExtractAPIKey strictly requires type == "juice" so foreign provider credentials
-// can never be sent to TryJuice endpoints.
+// ExtractAPIKey strictly requires type == "juice" and a valid ms_live_... key so
+// foreign provider credentials can never be sent to TryJuice endpoints.
 func ExtractAPIKey(storageJSON []byte) (string, string, error) {
 	auth, matched, err := ParseStoredAuth(storageJSON)
 	if err != nil {
@@ -118,9 +119,6 @@ func ExtractAPIKey(storageJSON []byte) (string, string, error) {
 	return auth.APIKey, auth.ProxyURL, nil
 }
 
-// AuthFileName produces a deterministic, key-stable filename derived from the
-// credential identity (Juice key ID or key hash) independent of label, so two
-// adds of the same key under different labels cannot create duplicate files.
 func AuthFileName(keyID, apiKey string) string {
 	idSlug := sanitizeSlug(keyID, 24)
 	if idSlug == "" {

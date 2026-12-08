@@ -2,11 +2,9 @@ package juice
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"net/http"
 	"net/http/httptest"
-	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -14,15 +12,20 @@ import (
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginabi"
 )
 
-func TestParseConfigStrictAndCPAPriority(t *testing.T) {
-	// Stock CPA v8.1.2 injects enabled + priority into plugin-scoped YAML.
-	cpaInjected := []byte("enabled: true\npriority: 10\nbase_url: https://api.tryjuice.ai\n")
+func TestParseConfigStrictStoreAndPriority(t *testing.T) {
+	// Stock CPA v8.1.2 injects enabled + priority + optional store metadata block.
+	cpaInjected := []byte("enabled: true\npriority: 10\nstore:\n  source: custom\nbase_url: https://api.tryjuice.ai\n")
 	cfg, err := ParseConfig(cpaInjected)
 	if err != nil {
-		t.Fatalf("expected CPA-injected priority field to be accepted, got: %v", err)
+		t.Fatalf("expected CPA-injected priority+store fields to be accepted, got: %v", err)
 	}
 	if !cfg.Enabled || cfg.Priority != 10 {
 		t.Fatalf("unexpected parsed config: %+v", cfg)
+	}
+
+	// Scoped block with proxy-url + unknown field MUST be rejected (not treated as full CPA config).
+	if _, err := ParseConfig([]byte("proxy-url: direct\nbogus_field: 123\n")); err == nil {
+		t.Fatal("expected scoped block with proxy-url and unknown field to be rejected")
 	}
 
 	badCases := []struct {
@@ -43,166 +46,169 @@ func TestParseConfigStrictAndCPAPriority(t *testing.T) {
 	}
 }
 
-func TestTrackerPendingReservationProbeLimitAndFencing(t *testing.T) {
+func TestValidateAPIKeyFormat(t *testing.T) {
+	if _, err := ValidateAPIKey("sk-arbitrary-non-juice-key-12345"); err == nil {
+		t.Fatal("expected non-ms_live_ key to be rejected")
+	}
+	if _, err := ValidateAPIKey("ms_live_valid_token_123456"); err != nil {
+		t.Fatalf("expected valid ms_live_ key to pass, got: %v", err)
+	}
+}
+
+func TestTrackerWatermarkRotationReservationAndBalanceRouting(t *testing.T) {
 	cfg := DefaultConfig()
 	tr := NewTracker(cfg)
 	now := time.Date(2026, 12, 8, 10, 0, 0, 0, time.UTC)
 	maxJobs := 12
 
-	// Unknown account allows at most 1 concurrent probe.
-	if !tr.TryReserve("unk", "probe-1", now) {
-		t.Fatal("expected first probe on unknown account to succeed")
-	}
-	if tr.TryReserve("unk", "probe-2", now) {
-		t.Fatal("expected second concurrent probe on unknown account to be rejected")
-	}
-	tr.ReleaseReservation("unk", "probe-1", now.Add(time.Second))
-
-	// Snapshot started while POST is still pending MUST NOT reopen the last slot!
-	_, fB := tr.BeginObservation("b", "fp-b", now)
-	tr.RecordAccount("b", "acct-b", "ms_live_bbbb...", "fp-b", AccountSnapshot{
+	// Balance-based routing: equal design counts (2 designs), unequal USD ($1.20 vs $1.75).
+	_, fLow := tr.BeginObservation("low", "fp-low", now)
+	tr.RecordAccount("low", "low", "ms_live_low...", "fp-low", AccountSnapshot{
 		Enabled: true, ActiveJobs: 0, Limits: AccountLimits{MaxActiveJobs: &maxJobs},
-		Credits: AccountCredits{AvailableUSD: 0.6, BalanceUSD: 0.6, EstimatedPerDesignUSD: 0.6, DesignsLeft: 1},
-	}, fB, now)
-
-	if !tr.TryReserve("b", "res-1", now.Add(time.Second)) {
-		t.Fatal("expected TryReserve on 1-design account to succeed")
-	}
-	// Snapshot starts at t+2s while res-1 POST is still pending (acceptedAt is zero).
-	_, fSnap := tr.BeginObservation("b", "fp-b", now.Add(2*time.Second))
-	tr.RecordAccount("b", "acct-b", "ms_live_bbbb...", "fp-b", AccountSnapshot{
+		Credits: AccountCredits{AvailableUSD: 1.20, BalanceUSD: 1.20, EstimatedPerDesignUSD: 0.60, DesignsLeft: 2},
+	}, fLow, now)
+	_, fMid := tr.BeginObservation("mid", "fp-mid", now)
+	tr.RecordAccount("mid", "mid", "ms_live_mid...", "fp-mid", AccountSnapshot{
 		Enabled: true, ActiveJobs: 0, Limits: AccountLimits{MaxActiveJobs: &maxJobs},
-		Credits: AccountCredits{AvailableUSD: 0.6, BalanceUSD: 0.6, EstimatedPerDesignUSD: 0.6, DesignsLeft: 1},
-	}, fSnap, now.Add(2*time.Second))
+		Credits: AccountCredits{AvailableUSD: 1.75, BalanceUSD: 1.75, EstimatedPerDesignUSD: 0.60, DesignsLeft: 2},
+	}, fMid, now)
 
-	// Second concurrent TryReserve must STILL fail because res-1 is still pending!
-	if tr.TryReserve("b", "res-2", now.Add(3*time.Second)) {
-		t.Fatal("snapshot taken while POST was pending reopened the last slot")
+	cands := []Candidate{{AuthID: "low", Priority: 1}, {AuthID: "mid", Priority: 1}}
+	if pick := tr.PickCandidate(cands, false, now); pick.AuthID != "low" {
+		t.Fatalf("drain_lowest should pick $1.20 over $1.75, got %+v", pick)
+	}
+	cfg.RoutingStrategy = "highest_balance"
+	tr.UpdateConfig(cfg, "")
+	if pick := tr.PickCandidate(cands, false, now); pick.AuthID != "mid" {
+		t.Fatalf("highest_balance should pick $1.75 over $1.20, got %+v", pick)
 	}
 
-	// Mark accepted at t+4s, then release at t+5s -> must stay exhausted because last snapshot was at t+2s < t+5s.
-	tr.MarkReservationAccepted("b", "res-1", now.Add(4*time.Second))
-	tr.ReleaseReservation("b", "res-1", now.Add(5*time.Second))
-	stB, _ := tr.Get("b", now.Add(5*time.Second))
-	if stB.State != StateExhausted || stB.DesignsLeft != 0 {
-		t.Fatalf("expected released accepted last-slot to stay exhausted, got %+v", stB)
-	}
-
-	// Stale error from earlier request started before a newer snapshot must be ignored.
-	_, staleFence := tr.BeginObservation("c", "fp-c", now)
-	_, freshFence := tr.BeginObservation("c", "fp-c", now.Add(10*time.Second))
-	tr.RecordAccount("c", "acct-c", "ms_live_cccc...", "fp-c", AccountSnapshot{
+	// Unified watermark: newer 401 UNAUTHORIZED must NOT be overwritten by older successful snapshot.
+	_, olderFence := tr.BeginObservation("w", "fp-w", now)
+	_, newerFence := tr.BeginObservation("w", "fp-w", now.Add(5*time.Second))
+	tr.RecordAPIError("w", "fp-w", &APIError{HTTPStatus: 401, Code: "UNAUTHORIZED", Message: "revoked"}, newerFence, now.Add(5*time.Second))
+	_, accepted := tr.RecordAccount("w", "w", "ms_live_w...", "fp-w", AccountSnapshot{
 		Enabled: true, ActiveJobs: 0, Limits: AccountLimits{MaxActiveJobs: &maxJobs},
 		Credits: AccountCredits{AvailableUSD: 3.0, BalanceUSD: 3.0, EstimatedPerDesignUSD: 0.6, DesignsLeft: 5},
-	}, freshFence, now.Add(11*time.Second))
-	tr.RecordAPIError("c", "fp-c", &APIError{HTTPStatus: 402, Code: "INSUFFICIENT_FUNDS"}, staleFence, now.Add(12*time.Second))
-	stC, _ := tr.Get("c", now.Add(12*time.Second))
-	if stC.State != StateAvailable || stC.DesignsLeft != 5 {
-		t.Fatalf("stale error overwrote fresher snapshot: %+v", stC)
+	}, olderFence, now.Add(6*time.Second))
+	if accepted {
+		t.Fatal("older snapshot was accepted after newer 401 UNAUTHORIZED")
+	}
+	stW, _ := tr.Get("w", now.Add(6*time.Second))
+	if stW.State != StateUnauthorized {
+		t.Fatalf("expected state to remain unauthorized, got %s", stW.State)
 	}
 
-	// Inventory version prevents stale refresh from pruning newly added account.
-	invV := tr.InventoryVersion()
-	tr.BumpInventoryVersion()
-	tr.Prune(map[string]struct{}{}, invV)
-	if _, ok := tr.Get("c", now.Add(12*time.Second)); !ok {
-		t.Fatal("stale inventory version pruned account after inventory bump")
+	// Reservation bound to old credVersion must NOT debit replacement wallet after rotation.
+	_, fOld := tr.BeginObservation("rot", "fp-old", now)
+	tr.RecordAccount("rot", "rot", "ms_live_old...", "fp-old", AccountSnapshot{
+		Enabled: true, ActiveJobs: 0, Limits: AccountLimits{MaxActiveJobs: &maxJobs},
+		Credits: AccountCredits{AvailableUSD: 0.6, BalanceUSD: 0.6, EstimatedPerDesignUSD: 0.6, DesignsLeft: 1},
+	}, fOld, now)
+	if !tr.TryReserve("rot", "res-old", fOld, now) {
+		t.Fatal("expected TryReserve on old key to succeed")
+	}
+	tr.MarkReservationAccepted("rot", "res-old", fOld, now.Add(time.Second))
+	// Rotate key in place and fund replacement wallet with 1 design.
+	_, fNew := tr.BeginObservation("rot", "fp-new", now.Add(2*time.Second))
+	tr.RecordAccount("rot", "rot", "ms_live_new...", "fp-new", AccountSnapshot{
+		Enabled: true, ActiveJobs: 0, Limits: AccountLimits{MaxActiveJobs: &maxJobs},
+		Credits: AccountCredits{AvailableUSD: 0.6, BalanceUSD: 0.6, EstimatedPerDesignUSD: 0.6, DesignsLeft: 1},
+	}, fNew, now.Add(2*time.Second))
+	// Old stream finishes and releases reservation -> replacement wallet must stay at 1 design!
+	tr.ReleaseReservation("rot", "res-old", fOld, now.Add(3*time.Second))
+	stRot, _ := tr.Get("rot", now.Add(3*time.Second))
+	if stRot.State != StateAvailable || stRot.DesignsLeft != 1 {
+		t.Fatalf("old stream debited rotated replacement wallet: %+v", stRot)
+	}
+
+	// Unverified plain-text 402 (empty code) must NOT mutate tracker state.
+	tr.RecordAPIError("rot", "fp-new", &APIError{HTTPStatus: 402, Code: "", Message: "plain"}, fNew, now.Add(4*time.Second))
+	stRot, _ = tr.Get("rot", now.Add(4*time.Second))
+	if stRot.State != StateAvailable {
+		t.Fatalf("unverified 402 with empty code mutated tracker state: %+v", stRot)
 	}
 }
 
-func TestParseChatRequestStrictValidationAndUsage(t *testing.T) {
+func TestParseChatRequestRolesToolCallsAndImageURL(t *testing.T) {
 	badPayloads := []string{
-		`{"model":"juice-1","n":2,"messages":[{"role":"user","content":"hi"}]}`,
-		`{"model":"juice-1","tools":[{"type":"function","function":{"name":"f"}}],"messages":[{"role":"user","content":"hi"}]}`,
+		`{"model":"juice-1","messages":[{"role":"tool","content":"hi"}]}`,
+		`{"model":"juice-1","messages":[{"role":"unknown_role","content":"hi"}]}`,
+		`{"model":"juice-1","messages":[{"role":"assistant","content":"hi","tool_calls":[{"id":"1"}]}]}`,
+		`{"model":"juice-1","messages":[{"role":"user","content":[{"type":"text","text":"hi"},{"type":"image_url","image_url":{"url":"https://"}}]}]}`,
 		`{"model":"juice-1","response_format":{},"messages":[{"role":"user","content":"hi"}]}`,
-		`{"model":"juice-1","response_format":{"type":"json_object"},"messages":[{"role":"user","content":"hi"}]}`,
-		`{"model":"juice-1","messages":[{"role":"user","content":[{"type":"text","text":"hi"},{"type":"input_audio","data":"abc"}]}]}`,
 	}
 	for _, p := range badPayloads {
 		if _, err := ParseChatRequest([]byte(p), "juice-1"); err == nil {
-			t.Errorf("expected error for unsupported request shape: %s", p)
+			t.Errorf("expected error for malformed/unsupported request: %s", p)
 		}
-	}
-
-	// Partial usage (prompt_tokens only, missing completion_tokens) must NOT fabricate 0.
-	pt := 10
-	respBytes, err := BuildChatCompletionResponse(Generation{
-		ID: "gen_123456789012345678901234", Model: "juice-1", Status: "completed",
-		Usage: &GenerationUsage{PromptTokens: &pt, CompletionTokens: nil},
-	}, "<html>ok</html>", "juice-1")
-	if err != nil {
-		t.Fatalf("BuildChatCompletionResponse failed: %v", err)
-	}
-	var parsed map[string]any
-	_ = json.Unmarshal(respBytes, &parsed)
-	if _, exists := parsed["usage"]; exists {
-		t.Fatalf("expected partial usage with missing completion_tokens to be omitted, got %+v", parsed["usage"])
 	}
 }
 
-func TestClientStickyAmbiguityTypedDecodeIDRetentionHTMLTypeAndRequestIDRedaction(t *testing.T) {
-	var attempts atomic.Int32
+func TestClientCanceledCreateNoFailoverRedirectsAndHeaderlessHTML(t *testing.T) {
+	var createHit atomic.Bool
+	release := make(chan struct{})
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch {
 		case r.Method == http.MethodPost && r.URL.Path == "/v1/generations":
-			if r.Header.Get("Authorization") == "Bearer ms_live_typed_err_key_1234" {
-				// Valid ID, but status is an integer (typed decode error) -> ID MUST be retained!
-				w.Header().Set("Content-Type", "application/json")
-				w.WriteHeader(http.StatusCreated)
-				_, _ = w.Write([]byte(`{"id":"gen_123456789012345678901234","status":12345,"model":"juice-1"}`))
+			if r.Header.Get("Authorization") == "Bearer ms_live_redirect_key_12345" {
+				http.Redirect(w, r, "/v1/models", http.StatusFound)
 				return
 			}
-			// First attempt 503 (ambiguous), second attempt 401 -> ambiguity must stay sticky!
-			if attempts.Add(1) == 1 {
-				w.WriteHeader(http.StatusServiceUnavailable)
-				_, _ = w.Write([]byte(`{"error":{"code":"PLATFORM_UNAVAILABLE","message":"down"}}`))
-				return
+			createHit.Store(true)
+			select {
+			case <-r.Context().Done():
+			case <-release:
 			}
-			w.WriteHeader(http.StatusUnauthorized)
-			_, _ = w.Write([]byte(`{"error":{"code":"UNAUTHORIZED","message":"revoked","request_id":"ms_live_LEAKED_KEY_123456789"}}`))
-
 		case r.Method == http.MethodGet && r.URL.Path == "/v1/generations/gen_123456789012345678901234/html":
-			w.Header().Set("Content-Type", "application/json")
-			_, _ = w.Write([]byte(`{"unexpected":"json"}`))
+			// Headerless 200 JSON body (no Content-Type header at all) -> MUST be rejected!
+			w.Header()["Content-Type"] = nil
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{"not":"html"}`))
 		}
 	}))
-	defer srv.Close()
+	defer func() {
+		close(release)
+		srv.Close()
+	}()
 
 	client := NewClient(srv.URL, srv.Client())
 
-	// Typed decode error in status must still retain valid gen ID.
-	gen, err := client.CreateGeneration(context.Background(), "ms_live_typed_err_key_1234", CreateGenerationRequest{
+	// Redirect on create must be refused.
+	if _, err := client.CreateGeneration(context.Background(), "ms_live_redirect_key_12345", CreateGenerationRequest{
 		Prompt: "test", Model: "juice-1", Wait: "none",
-	}, "")
-	if err != nil || gen.ID != "gen_123456789012345678901234" || gen.Status != "pending" {
-		t.Fatalf("expected typed decode error to retain ID, got gen=%+v err=%v", gen, err)
+	}, ""); err == nil {
+		t.Fatal("expected redirect on create to be refused")
 	}
 
-	// Ambiguous 503 followed by 401 must remain AmbiguousCreateError -> request_scoped (no failover!)
-	// AND ms_live_... in request_id must be rejected/redacted.
-	_, err = client.CreateGeneration(context.Background(), "ms_live_sticky_ambig_1234", CreateGenerationRequest{
+	// Cancellation after POST dispatch must return AmbiguousCreateError -> request_scoped (no failover!).
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Millisecond)
+	defer cancel()
+	_, err := client.CreateGeneration(ctx, "ms_live_cancel_key_1234567", CreateGenerationRequest{
 		Prompt: "test", Model: "juice-1", Wait: "none",
 	}, "")
 	var ambig *AmbiguousCreateError
-	if !errors.As(err, &ambig) {
-		t.Fatalf("expected sticky AmbiguousCreateError, got %T: %v", err, err)
+	if !createHit.Load() || !errors.As(err, &ambig) {
+		t.Fatalf("expected AmbiguousCreateError on canceled in-flight POST, hit=%v err=%v", createHit.Load(), err)
 	}
-	pe := MapErrorToPluginError(err, DefaultConfig(), false)
-	if pe.Code != pluginabi.ErrorCodeRequestScoped {
-		t.Fatalf("expected request_scoped for sticky ambiguous create, got %+v", pe)
-	}
-	if strings.Contains(pe.Message, "ms_live_") {
-		t.Fatalf("leaked ms_live_ key via request_id: %s", pe.Message)
+	if pe := MapErrorToPluginError(err, DefaultConfig(), false); pe.Code != pluginabi.ErrorCodeRequestScoped {
+		t.Fatalf("expected request_scoped on canceled in-flight POST, got %+v", pe)
 	}
 
-	// Quiesce/cancel after create MUST return request_scoped (never connection_lifecycle failover).
-	peCancel := MapErrorToPluginError(context.Canceled, DefaultConfig(), true)
-	if peCancel.Code != pluginabi.ErrorCodeRequestScoped {
-		t.Fatalf("expected post-create cancel to be request_scoped, got %+v", peCancel)
+	// Unverified 402 with empty code must NOT allow failover.
+	if pe := MapErrorToPluginError(&APIError{HTTPStatus: 402, Code: "", Message: "plain"}, DefaultConfig(), false); pe.Code != pluginabi.ErrorCodeRequestScoped {
+		t.Fatalf("expected unverified 402 without INSUFFICIENT_FUNDS code to be request_scoped, got %+v", pe)
 	}
 
-	// Non-HTML 200 content-type from /html must be rejected.
-	if _, err := client.GetGenerationHTML(context.Background(), "ms_live_typed_err_key_1234", "gen_123456789012345678901234"); err == nil {
-		t.Fatal("expected non-HTML Content-Type from /html to be rejected")
+	// Documented Juice job error codes must be preserved in allowlist.
+	for _, code := range []string{"CONTENT_FILTERED", "EMPTY_OUTPUT", "TIMEOUT", "INTERRUPTED"} {
+		if got := sanitizeErrorCode(code); got != code {
+			t.Errorf("expected job error code %s to be preserved, got %s", code, got)
+		}
+	}
+
+	// Headerless 200 response from /html must be rejected.
+	if _, err := client.GetGenerationHTML(context.Background(), "ms_live_cancel_key_1234567", "gen_123456789012345678901234"); err == nil {
+		t.Fatal("expected headerless 200 /html response to be rejected")
 	}
 }

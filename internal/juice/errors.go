@@ -2,6 +2,7 @@ package juice
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"net/http"
 
@@ -50,13 +51,34 @@ func ClassifyInsufficientFunds(details *ErrorDetails) (held bool, balanceUSD flo
 	return false, balanceUSD, inFlight, estPerDesign
 }
 
+// PoolExhaustedPluginError builds a terminal 503 error whose JSON body preserves
+// the machine-readable code "juice_pool_exhausted" through CPA's HTTP error handler.
+func PoolExhaustedPluginError(reason string) *pluginabi.Error {
+	if reason == "" {
+		reason = "all Juice accounts are exhausted (0 designs left)"
+	}
+	body, _ := json.Marshal(map[string]any{
+		"error": map[string]any{
+			"message": reason,
+			"type":    "server_error",
+			"code":    "juice_pool_exhausted",
+		},
+	})
+	return &pluginabi.Error{
+		Code:       pluginabi.ErrorCodeRequestScoped,
+		Message:    string(body),
+		HTTPStatus: http.StatusServiceUnavailable,
+	}
+}
+
 // MapErrorToPluginError translates Juice API / transport errors into structured CPA
 // pluginabi.Error values.
 //
-// Cross-account failover is restricted strictly to documented pre-create rejections
-// (status + documented code) that Juice guarantees created NO job. Any ambiguous
-// create outcome or post-create error (including lifecycle cancellation!) is mapped
-// to ErrorCodeRequestScoped so CPA NEVER replays on a second account.
+// Cross-account failover is restricted strictly to exact documented pre-create
+// status+code pairs (402 INSUFFICIENT_FUNDS, 429 TOO_MANY_REQUESTS,
+// 401 UNAUTHORIZED, 403 PLATFORM_ACCESS_DISABLED). Any ambiguous create outcome
+// or post-create error (including cancellation) is mapped to ErrorCodeRequestScoped
+// so CPA NEVER replays on a second account.
 func MapErrorToPluginError(err error, cfg Config, afterCreate bool) *pluginabi.Error {
 	if err == nil {
 		return nil
@@ -126,15 +148,8 @@ func MapErrorToPluginError(err error, cfg Config, afterCreate bool) *pluginabi.E
 		}
 	}
 
-	switch apiErr.HTTPStatus {
-	case http.StatusPaymentRequired: // 402 INSUFFICIENT_FUNDS (nothing created)
-		if apiErr.Code != "" && apiErr.Code != "INSUFFICIENT_FUNDS" {
-			return &pluginabi.Error{
-				Code:       pluginabi.ErrorCodeRequestScoped,
-				Message:    apiErr.PublicMessage(),
-				HTTPStatus: http.StatusPaymentRequired,
-			}
-		}
+	switch {
+	case apiErr.HTTPStatus == http.StatusPaymentRequired && apiErr.Code == "INSUFFICIENT_FUNDS":
 		held, _, _, _ := ClassifyInsufficientFunds(apiErr.Details)
 		if held {
 			return &pluginabi.Error{
@@ -153,14 +168,7 @@ func MapErrorToPluginError(err error, cfg Config, afterCreate bool) *pluginabi.E
 			Retryable:         true,
 		}
 
-	case http.StatusTooManyRequests: // 429 TOO_MANY_REQUESTS (nothing created)
-		if apiErr.Code != "" && apiErr.Code != "TOO_MANY_REQUESTS" {
-			return &pluginabi.Error{
-				Code:       pluginabi.ErrorCodeRequestScoped,
-				Message:    apiErr.PublicMessage(),
-				HTTPStatus: http.StatusTooManyRequests,
-			}
-		}
+	case apiErr.HTTPStatus == http.StatusTooManyRequests && apiErr.Code == "TOO_MANY_REQUESTS":
 		retryAfter := clampRetryAfter(apiErr.RetryAfterSeconds, 15)
 		return &pluginabi.Error{
 			Code:              pluginabi.ErrorCodeTransientRateLimit,
@@ -170,14 +178,7 @@ func MapErrorToPluginError(err error, cfg Config, afterCreate bool) *pluginabi.E
 			Retryable:         true,
 		}
 
-	case http.StatusUnauthorized: // 401 UNAUTHORIZED (nothing created)
-		if apiErr.Code != "" && apiErr.Code != "UNAUTHORIZED" {
-			return &pluginabi.Error{
-				Code:       pluginabi.ErrorCodeRequestScoped,
-				Message:    apiErr.PublicMessage(),
-				HTTPStatus: http.StatusUnauthorized,
-			}
-		}
+	case apiErr.HTTPStatus == http.StatusUnauthorized && apiErr.Code == "UNAUTHORIZED":
 		return &pluginabi.Error{
 			Code:              pluginabi.ErrorCodeCredentialQuota,
 			Message:           apiErr.PublicMessage(),
@@ -187,28 +188,14 @@ func MapErrorToPluginError(err error, cfg Config, afterCreate bool) *pluginabi.E
 			Retryable:         true,
 		}
 
-	case http.StatusForbidden:
-		if apiErr.Code == "PLATFORM_ACCESS_DISABLED" {
-			return &pluginabi.Error{
-				Code:              pluginabi.ErrorCodeCredentialQuota,
-				Message:           apiErr.PublicMessage(),
-				HTTPStatus:        http.StatusForbidden,
-				RetryAfterSeconds: cfg.ExhaustedCooldownSeconds,
-				CredentialScoped:  true,
-				Retryable:         true,
-			}
-		}
+	case apiErr.HTTPStatus == http.StatusForbidden && apiErr.Code == "PLATFORM_ACCESS_DISABLED":
 		return &pluginabi.Error{
-			Code:       pluginabi.ErrorCodeRequestScoped,
-			Message:    apiErr.PublicMessage(),
-			HTTPStatus: http.StatusForbidden,
-		}
-
-	case http.StatusBadRequest, http.StatusRequestEntityTooLarge, http.StatusNotFound, http.StatusConflict:
-		return &pluginabi.Error{
-			Code:       pluginabi.ErrorCodeRequestScoped,
-			Message:    apiErr.PublicMessage(),
-			HTTPStatus: apiErr.HTTPStatus,
+			Code:              pluginabi.ErrorCodeCredentialQuota,
+			Message:           apiErr.PublicMessage(),
+			HTTPStatus:        http.StatusForbidden,
+			RetryAfterSeconds: cfg.ExhaustedCooldownSeconds,
+			CredentialScoped:  true,
+			Retryable:         true,
 		}
 
 	default:

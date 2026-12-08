@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/url"
 	"strings"
 	"time"
 )
@@ -44,8 +45,11 @@ type openAIChatRequest struct {
 }
 
 type openAIMessage struct {
-	Role    string          `json:"role"`
-	Content json.RawMessage `json:"content"`
+	Role         string            `json:"role"`
+	Content      json.RawMessage   `json:"content"`
+	ToolCalls    []json.RawMessage `json:"tool_calls,omitempty"`
+	FunctionCall json.RawMessage   `json:"function_call,omitempty"`
+	ToolCallID   string            `json:"tool_call_id,omitempty"`
 }
 
 type openAIContentPart struct {
@@ -109,6 +113,18 @@ func ParseChatRequest(raw []byte, fallbackModel string) (ChatParams, error) {
 
 	for _, msg := range req.Messages {
 		role := strings.ToLower(strings.TrimSpace(msg.Role))
+		switch role {
+		case "system", "developer", "user", "assistant":
+		default:
+			return ChatParams{}, fmt.Errorf("unsupported message role %q", msg.Role)
+		}
+		if len(msg.ToolCalls) > 0 || strings.TrimSpace(msg.ToolCallID) != "" {
+			return ChatParams{}, errors.New("juice does not support tool_calls messages")
+		}
+		if fc := strings.TrimSpace(string(msg.FunctionCall)); fc != "" && fc != "null" {
+			return ChatParams{}, errors.New("juice does not support function_call messages")
+		}
+
 		text, msgImages, err := extractMessageContent(msg.Content)
 		if err != nil {
 			return ChatParams{}, err
@@ -196,6 +212,20 @@ func countRoleMessages(msgs []openAIMessage) int {
 	return nonEmpty
 }
 
+func validateImageURL(raw string) error {
+	if strings.HasPrefix(raw, "data:image/") {
+		if !strings.Contains(raw, ",") {
+			return errors.New("invalid data:image URL")
+		}
+		return nil
+	}
+	u, err := url.Parse(raw)
+	if err != nil || !strings.EqualFold(u.Scheme, "https") || strings.TrimSpace(u.Hostname()) == "" {
+		return errors.New("juice images must be valid https:// URLs with a host or data:image/... URLs")
+	}
+	return nil
+}
+
 func extractMessageContent(raw json.RawMessage) (string, []string, error) {
 	trimmed := bytesTrimSpace(raw)
 	if len(trimmed) == 0 || string(trimmed) == "null" {
@@ -227,8 +257,8 @@ func extractMessageContent(raw json.RawMessage) (string, []string, error) {
 					return "", nil, errors.New("image_url content part must include a non-empty url")
 				}
 				u := strings.TrimSpace(part.ImageURL.URL)
-				if !strings.HasPrefix(u, "https://") && !strings.HasPrefix(u, "data:image/") {
-					return "", nil, errors.New("juice images must be https:// URLs or data:image/... URLs")
+				if err := validateImageURL(u); err != nil {
+					return "", nil, err
 				}
 				images = append(images, u)
 			default:
@@ -256,8 +286,6 @@ func mapFinishReason(gen Generation) string {
 	return "stop"
 }
 
-// openAIUsageMap only emits usage when both prompt and completion counts are
-// reported (never fabricating 0 for a missing field), while preserving explicit 0s.
 func openAIUsageMap(u *GenerationUsage) map[string]any {
 	if u == nil || u.PromptTokens == nil || u.CompletionTokens == nil {
 		return nil
