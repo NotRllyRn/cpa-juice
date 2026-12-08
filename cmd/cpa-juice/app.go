@@ -510,10 +510,10 @@ func (a *application) handleAuthParse(raw []byte) []byte {
 	if err := validateJuiceProvider(req.Provider); err != nil {
 		return okEnvelope(pluginapi.AuthParseResponse{Handled: false})
 	}
-	if len(req.RawJSON) > 1<<20 {
+	if len(req.RawJSON) > 512<<10 {
 		return errorEnvelope(&pluginabi.Error{
 			Code:       pluginabi.ErrorCodeRequestScoped,
-			Message:    "Juice auth file exceeds 1 MiB limit",
+			Message:    "Juice auth file exceeds 512 KiB limit",
 			HTTPStatus: http.StatusBadRequest,
 		})
 	}
@@ -792,6 +792,13 @@ func (a *application) handleAuthRefresh(raw []byte) []byte {
 				})
 			}
 		} else if preStatus == committedAuthNotFound && a.tracker.IsPendingRegistration(req.AuthID, a.now()) {
+			if _, okDisk := a.verifyPendingDiskFile(req.AuthID, fp); !okDisk {
+				return errorEnvelope(&pluginabi.Error{
+					Code:       pluginabi.ErrorCodeRequestScoped,
+					Message:    "auth refresh superseded by newer or deleted credential",
+					HTTPStatus: http.StatusConflict,
+				})
+			}
 			wasPending = true
 		} else if preStatus != committedAuthActive && preStatus != committedAuthDisabled {
 			return errorEnvelope(&pluginabi.Error{
@@ -942,19 +949,11 @@ func (a *application) handleModelsForAuth(raw []byte) []byte {
 			if status == committedAuthActive {
 				proxyURL = liveProxy
 			} else if status == committedAuthNotFound && exists && a.tracker.IsPendingRegistration(req.AuthID, a.now()) {
-				// Verify pending file still exists on disk, is enabled, and matches fp.
-				diskPath := a.resolveAuthFilePath(req.AuthID, nil)
-				if diskPath != "" {
-					rawDisk, rErr := readRegularFileLimited(diskPath, 1<<20)
-					if rErr != nil {
-						return okEnvelope(pluginapi.ModelResponse{Provider: juice.ProviderID, Models: staticJuiceModels()})
-					}
-					parsedDisk, isJuiceDisk, pErr := juice.ParseStoredAuth(rawDisk)
-					if pErr != nil || !isJuiceDisk || parsedDisk.Disabled || juice.KeyFingerprint(parsedDisk.APIKey) != fp {
-						return okEnvelope(pluginapi.ModelResponse{Provider: juice.ProviderID, Models: staticJuiceModels()})
-					}
-					proxyURL = parsedDisk.ProxyURL
+				diskProxy, okDisk := a.verifyPendingDiskFile(req.AuthID, fp)
+				if !okDisk {
+					return okEnvelope(pluginapi.ModelResponse{Provider: juice.ProviderID, Models: staticJuiceModels()})
 				}
+				proxyURL = diskProxy
 				wasPending = true
 			} else {
 				return okEnvelope(pluginapi.ModelResponse{
@@ -1815,7 +1814,16 @@ func (a *application) handleQuotaFetch(raw []byte) []byte {
 	} else {
 		if a.host != nil && status != committedAuthActive {
 			if status == committedAuthNotFound && a.tracker.IsPendingRegistration(req.AuthID, a.now()) {
-				wasPending = true
+				if diskProxy, okDisk := a.verifyPendingDiskFile(req.AuthID, fp); okDisk {
+					proxyURL = diskProxy
+					wasPending = true
+				} else {
+					return errorEnvelope(&pluginabi.Error{
+						Code:       pluginabi.ErrorCodeRequestScoped,
+						Message:    "quota fetch superseded by configuration or credential change; retry",
+						HTTPStatus: http.StatusConflict,
+					})
+				}
 			} else {
 				return errorEnvelope(&pluginabi.Error{
 					Code:       pluginabi.ErrorCodeRequestScoped,
@@ -1976,7 +1984,15 @@ func (a *application) handleQuotaReset(raw []byte) []byte {
 		needsAdopt = true
 	} else if a.host != nil && status != committedAuthActive {
 		if status == committedAuthNotFound && a.tracker.IsPendingRegistration(req.AuthID, a.now()) {
-			wasPending = true
+			if diskProxy, okDisk := a.verifyPendingDiskFile(req.AuthID, fp); okDisk {
+				proxyURL = diskProxy
+				wasPending = true
+			} else {
+				return okEnvelope(pluginapi.QuotaResetResponse{
+					Success: false,
+					Message: "refresh was superseded by newer account state; retry",
+				})
+			}
 		} else {
 			return okEnvelope(pluginapi.QuotaResetResponse{
 				Success: false,
@@ -2260,6 +2276,38 @@ func (a *application) handleAddAccount(baseCtx context.Context, body []byte) []b
 			"error": "CPA auth directory is not yet known; retry after startup",
 		})
 	}
+	// Also check unregistered .json files already in authDir so a custom-named
+	// or pre-watcher file with the same key returns idempotent 200 instead of
+	// creating a duplicate file or overwriting its saved proxy on replace=true.
+	if entries, err := os.ReadDir(authDir); err == nil {
+		for _, e := range entries {
+			if e.IsDir() || !strings.HasSuffix(strings.ToLower(e.Name()), ".json") {
+				continue
+			}
+			fullPath := filepath.Join(authDir, e.Name())
+			rawDisk, rErr := readRegularFileLimited(fullPath, 1<<20)
+			if rErr != nil {
+				continue
+			}
+			if parsedDisk, isJuiceDisk, pErr := juice.ParseStoredAuth(rawDisk); pErr == nil && isJuiceDisk && juice.KeyFingerprint(parsedDisk.APIKey) == fp {
+				var existingState juice.AccountState
+				if !parsedDisk.Disabled {
+					var ok bool
+					existingState, ok = a.tracker.GetForKey(e.Name(), fp, origEpoch, a.now())
+					if !ok {
+						existingState = juice.BuildAccountState(e.Name(), parsedDisk.Label, prefix, &snap, cfg, a.now())
+					}
+				}
+				return mgmtJSON(http.StatusOK, map[string]any{
+					"file":           e.Name(),
+					"path":           fullPath,
+					"already_exists": true,
+					"disabled":       parsedDisk.Disabled,
+					"account":        existingState,
+				})
+			}
+		}
+	}
 
 	stored := juice.StoredAuth{
 		Type:     juice.ProviderID,
@@ -2425,6 +2473,8 @@ func (a *application) refreshAllAccounts(baseCtx context.Context) (int, []string
 		return 0, []string{"CPA host configuration refresh in progress; retry"}
 	}
 	listHostGen := a.hostSummaryGeneration()
+	_, listAuthDir := a.getCachedHostInfo()
+	normListAuthDir := normalizeDirPath(listAuthDir)
 	listStartedAt := a.now()
 	invVersion, listSeq, savesActive := a.tracker.BeginInventorySnapshot()
 	var listResp struct {
@@ -2442,6 +2492,10 @@ func (a *application) refreshAllAccounts(baseCtx context.Context) (int, []string
 	var targets []target
 	for _, f := range listResp.Files {
 		if !strings.EqualFold(f.Provider, juice.ProviderID) && !strings.EqualFold(f.Type, juice.ProviderID) {
+			continue
+		}
+		if p := strings.TrimSpace(f.Path); p != "" && normListAuthDir != "" && !isPathWithinDir(p, normListAuthDir) {
+			// Skip credentials belonging to a retired auth-dir before reading or probing.
 			continue
 		}
 		authID := f.ID
@@ -2543,7 +2597,8 @@ func (a *application) refreshAllAccounts(baseCtx context.Context) (int, []string
 			continue
 		}
 
-		client, err := a.newClient(curCfg, proxyURL, curHostProxy, true)
+		usedProxy := a.resolveProxyURL(curCfg, proxyURL, curHostProxy, true)
+		client, err := juice.NewClientWithProxy(curCfg.BaseURL, usedProxy)
 		if err != nil {
 			errs = append(errs, fmt.Sprintf("%s: %v", t.authID, err))
 			continue
@@ -2554,7 +2609,7 @@ func (a *application) refreshAllAccounts(baseCtx context.Context) (int, []string
 		// Re-verify the auth is still enabled and holds the same key before
 		// committing quota/error state so a file disabled, deleted, or rotated
 		// during GetAccount is skipped (and removed from known so Prune drops it).
-		postStatus := a.inspectCommittedKey(t.authID, fp)
+		postStatus, postProxy := a.inspectCommittedKeyWithProxy(t.authID, fp)
 		if postStatus == committedAuthDisabled || postStatus == committedAuthDisabledMismatch {
 			a.tracker.ClearPendingRegistrationIfFingerprint(t.authID, fp)
 			delete(known, t.authID)
@@ -2580,21 +2635,30 @@ func (a *application) refreshAllAccounts(baseCtx context.Context) (int, []string
 				continue
 			}
 		}
-		if a.isAwaitingHostSummary() || a.hostSummaryGeneration() != listHostGen || a.tracker.Epoch() != listEpoch {
+		a.mu.RLock()
+		if a.stopping || !a.hasValidConfig || !a.cfg.Enabled || a.awaitingHostSummary ||
+			a.hostSummaryGen != listHostGen || a.tracker.Epoch() != listEpoch || a.cfg.BaseURL != listCfg.BaseURL {
+			a.mu.RUnlock()
 			completedInventory = false
 			break
+		}
+		if a.resolveProxyURL(a.cfg, postProxy, a.cachedHostProxy, true) != usedProxy {
+			a.mu.RUnlock()
+			continue
 		}
 		if err != nil {
 			var apiErr *juice.APIError
 			if errors.As(err, &apiErr) {
 				a.tracker.RecordAPIError(t.authID, fp, apiErr, fence, a.now())
 			}
+			a.mu.RUnlock()
 			errs = append(errs, fmt.Sprintf("%s: %s", t.authID, juice.SanitizeMessage(err.Error())))
 			continue
 		}
 		if _, accepted := a.tracker.RecordAccount(t.authID, t.entry.Label, prefix, fp, snap, fence, a.now()); accepted {
 			refreshed++
 		}
+		a.mu.RUnlock()
 	}
 	if completedInventory && !savesActive && baseCtx.Err() == nil {
 		a.mu.RLock()
@@ -2607,10 +2671,32 @@ func (a *application) refreshAllAccounts(baseCtx context.Context) (int, []string
 	return refreshed, errs
 }
 
+func (a *application) verifyPendingDiskFile(authID, fp string) (string, bool) {
+	diskPath := a.resolveAuthFilePath(authID, nil)
+	if diskPath == "" {
+		return "", false
+	}
+	_, cachedDir := a.getCachedHostInfo()
+	if normDir := normalizeDirPath(cachedDir); normDir != "" && !isPathWithinDir(diskPath, normDir) {
+		return "", false
+	}
+	rawDisk, err := readRegularFileLimited(diskPath, 1<<20)
+	if err != nil {
+		return "", false
+	}
+	parsed, isJuice, err := juice.ParseStoredAuth(rawDisk)
+	if err != nil || !isJuice || parsed.Disabled || juice.KeyFingerprint(parsed.APIKey) != fp {
+		return "", false
+	}
+	return strings.TrimSpace(parsed.ProxyURL), true
+}
+
 func (a *application) findExistingProxyForKey(fp string) string {
 	if fp == "" {
 		return ""
 	}
+	_, cachedDir := a.getCachedHostInfo()
+	normDir := normalizeDirPath(cachedDir)
 	if a.host != nil {
 		var listResp struct {
 			Files []pluginapi.HostAuthFileEntry `json:"files"`
@@ -2618,6 +2704,9 @@ func (a *application) findExistingProxyForKey(fp string) string {
 		if err := a.host(pluginabi.MethodHostAuthList, struct{}{}, &listResp); err == nil {
 			for _, f := range listResp.Files {
 				if !strings.EqualFold(f.Provider, juice.ProviderID) && !strings.EqualFold(f.Type, juice.ProviderID) {
+					continue
+				}
+				if p := strings.TrimSpace(f.Path); p != "" && normDir != "" && !isPathWithinDir(p, normDir) {
 					continue
 				}
 				rawJSON, err := a.readAuthJSON(f)
@@ -2634,8 +2723,7 @@ func (a *application) findExistingProxyForKey(fp string) string {
 	}
 	// Also check unregistered auth files on disk in cachedAuthDir so immediate
 	// duplicate retries before CPA watcher ingestion still use the saved proxy.
-	_, cachedDir := a.getCachedHostInfo()
-	if normDir := normalizeDirPath(cachedDir); normDir != "" {
+	if normDir != "" {
 		if entries, err := os.ReadDir(normDir); err == nil {
 			for _, e := range entries {
 				if e.IsDir() || !strings.HasSuffix(strings.ToLower(e.Name()), ".json") {
