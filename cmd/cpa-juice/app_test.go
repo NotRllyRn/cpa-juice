@@ -1116,13 +1116,22 @@ func TestRound13FreshRefreshRelativeAuthDirSymlinkReadAndNoMutateOn409(t *testin
 }
 
 func TestRound15AliasStripPendingSlotMidDeleteHoldPreserveAndNestedName(t *testing.T) {
-	// 1. auth.parse must strip api-key / apikey aliases from AuthData.Metadata so CPA cannot overlay a different key.
+	// 1. auth.parse must reject duplicate api_key/api-key/apikey aliases with 400,
+	// and never leak api_key into AuthData.Metadata on valid files.
 	a := newApplication(func(method string, payload any, dst any) error { return nil })
 	defer a.stop()
-	pEnv := callApp(t, a, pluginabi.MethodAuthParse, pluginapi.AuthParseRequest{
+	dupEnv := callApp(t, a, pluginabi.MethodAuthParse, pluginapi.AuthParseRequest{
 		FileName: "alias.json",
 		Provider: "juice",
 		RawJSON:  []byte(`{"type":"juice","api_key":"ms_live_real_key_A_123456","api-key":"ms_live_wrong_key_B_9999","apikey":"ms_live_wrong_key_C_9999","request_retry":2}`),
+	})
+	if dupEnv.OK || dupEnv.Error == nil || dupEnv.Error.HTTPStatus != http.StatusBadRequest {
+		t.Fatalf("expected 400 rejecting duplicate api_key aliases, got ok=%v err=%+v", dupEnv.OK, dupEnv.Error)
+	}
+	pEnv := callApp(t, a, pluginabi.MethodAuthParse, pluginapi.AuthParseRequest{
+		FileName: "alias.json",
+		Provider: "juice",
+		RawJSON:  []byte(`{"type":"juice","api_key":"ms_live_real_key_A_123456","request_retry":2}`),
 	})
 	var pResp pluginapi.AuthParseResponse
 	if !pEnv.OK || json.Unmarshal(pEnv.Result, &pResp) != nil {
@@ -1161,9 +1170,6 @@ func TestRound15AliasStripPendingSlotMidDeleteHoldPreserveAndNestedName(t *testi
 	}
 	tr.MarkReservationAccepted("slot.json", "rA", f1, now.Add(4*time.Second))
 	tr.ReleaseReservation("slot.json", "rA", f1, now.Add(5*time.Second))
-	if st, _ := tr.Get("slot.json", now.Add(5*time.Second)); st.DesignsLeft != 0 {
-		t.Fatalf("expected rA release to debit DesignsLeft to 0, got %d", st.DesignsLeft)
-	}
 
 	// 3. ReleaseReservation must NOT overwrite StateHeld with StateExhausted.
 	_, fH, _ := tr.BeginObservation("held.json", "fp-h", now)
@@ -1265,5 +1271,77 @@ func TestRound15AliasStripPendingSlotMidDeleteHoldPreserveAndNestedName(t *testi
 	_ = json.Unmarshal(addEnv.Result, &mr)
 	if mr.StatusCode != http.StatusCreated {
 		t.Fatalf("nested same-basename file caused false 409 for root target: %d %s", mr.StatusCode, string(mr.Body))
+	}
+}
+
+func TestRound16SlotMathCompletedNoDoubleDebitDupKeyAndReconcilePrune(t *testing.T) {
+	// 1. With max_active_jobs=2, A active + B pending, quota refresh seeing ActiveJobs=1, then B accepted -> C MUST be rejected!
+	tr := juice.NewTracker(juice.DefaultConfig())
+	now := time.Now()
+	max2 := 2
+	_, f, _ := tr.BeginObservation("two.json", "fp-2", now)
+	tr.RecordAccount("two.json", "two", "ms_live_2...", "fp-2", juice.AccountSnapshot{
+		Enabled: true, ActiveJobs: 0, Limits: juice.AccountLimits{MaxActiveJobs: &max2},
+		Credits: juice.AccountCredits{AvailableUSD: 3.0, BalanceUSD: 3.0, EstimatedPerDesignUSD: 0.6, DesignsLeft: 5},
+	}, f, now)
+	if !tr.TryReserve("two.json", "rA", f, now.Add(time.Second)) {
+		t.Fatal("rA reserve failed")
+	}
+	tr.MarkReservationAccepted("two.json", "rA", f, now.Add(2*time.Second))
+	if !tr.TryReserve("two.json", "rB", f, now.Add(3*time.Second)) {
+		t.Fatal("rB reserve failed")
+	}
+	// Quota refresh sees only A active (ActiveJobs=1, InFlightDesigns=1).
+	_, fQ, _ := tr.BeginObservation("two.json", "fp-2", now.Add(4*time.Second))
+	tr.RecordAccount("two.json", "two", "ms_live_2...", "fp-2", juice.AccountSnapshot{
+		Enabled: true, ActiveJobs: 1, Limits: juice.AccountLimits{MaxActiveJobs: &max2},
+		Credits: juice.AccountCredits{AvailableUSD: 2.4, BalanceUSD: 3.0, HeldUSD: 0.6, InFlightDesigns: 1, EstimatedPerDesignUSD: 0.6, DesignsLeft: 4},
+	}, fQ, now.Add(4*time.Second))
+	// B is now accepted; both A and B are active -> C MUST NOT be admitted!
+	tr.MarkReservationAccepted("two.json", "rB", f, now.Add(5*time.Second))
+	if tr.TryReserve("two.json", "rC", f, now.Add(6*time.Second)) {
+		t.Fatal("quota refresh with ActiveJobs=1 reopened slot for rC when 2 local reservations are active")
+	}
+
+	// 2. Completed job already reflected in quota refresh (ActiveJobs=0, reduced DesignsLeft=1) must NOT be double-debited on release.
+	_, fDone, _ := tr.BeginObservation("done.json", "fp-d", now)
+	tr.RecordAccount("done.json", "done", "ms_live_d...", "fp-d", juice.AccountSnapshot{
+		Enabled: true, ActiveJobs: 0, Limits: juice.AccountLimits{MaxActiveJobs: &max2},
+		Credits: juice.AccountCredits{AvailableUSD: 1.2, BalanceUSD: 1.2, EstimatedPerDesignUSD: 0.6, DesignsLeft: 2},
+	}, fDone, now)
+	if !tr.TryReserve("done.json", "r1", fDone, now.Add(time.Second)) {
+		t.Fatal("r1 reserve failed")
+	}
+	tr.MarkReservationAccepted("done.json", "r1", fDone, now.Add(2*time.Second))
+	// Juice finishes r1 and charges it; refresh sees ActiveJobs=0 and DesignsLeft=1.
+	_, fAfter, _ := tr.BeginObservation("done.json", "fp-d", now.Add(3*time.Second))
+	tr.RecordAccount("done.json", "done", "ms_live_d...", "fp-d", juice.AccountSnapshot{
+		Enabled: true, ActiveJobs: 0, Limits: juice.AccountLimits{MaxActiveJobs: &max2},
+		Credits: juice.AccountCredits{AvailableUSD: 0.6, BalanceUSD: 0.6, EstimatedPerDesignUSD: 0.6, DesignsLeft: 1},
+	}, fAfter, now.Add(3*time.Second))
+	tr.ReleaseReservation("done.json", "r1", fDone, now.Add(4*time.Second))
+	if st, _ := tr.Get("done.json", now.Add(4*time.Second)); st.DesignsLeft != 1 || st.State != juice.StateAvailable {
+		t.Fatalf("completed job was double-debited on release: %+v", st)
+	}
+
+	// 3. Duplicate case-variant api_key / API_KEY in auth JSON must be rejected with 400.
+	if _, matched, err := juice.ParseStoredAuth([]byte(`{"type":"juice","api_key":"ms_live_key_A_12345678","API_KEY":"ms_live_key_B_12345678"}`)); !matched || err == nil {
+		t.Fatalf("expected duplicate api_key/API_KEY to be rejected, got matched=%v err=%v", matched, err)
+	}
+
+	// 4. Discovering untracked B during reconciliation must NOT prevent that same pass from pruning deleted A.
+	_, fOldA, _ := tr.BeginObservation("oldA.json", "fp-oldA", now)
+	_ = fOldA
+	inv, seq, _ := tr.BeginInventorySnapshot()
+	preB, ok := tr.BeginRefreshObservation("newB.json", seq, now.Add(time.Second))
+	if !ok {
+		t.Fatal("expected BeginRefreshObservation for newB to succeed")
+	}
+	if _, _, adopted := tr.AdoptKeyWithFence("newB.json", "fp-newB", preB, now.Add(time.Second)); !adopted {
+		t.Fatal("expected AdoptKeyWithFence for newB to succeed")
+	}
+	tr.Prune(map[string]struct{}{"newB.json": {}, "two.json": {}, "done.json": {}}, inv, seq, now.Add(time.Second))
+	if _, exists := tr.Get("oldA.json", now.Add(2*time.Second)); exists {
+		t.Fatal("discovering newB in reconciliation prevented Prune from removing deleted oldA")
 	}
 }

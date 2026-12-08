@@ -352,7 +352,10 @@ func (t *Tracker) adoptKeyWithFence(authID, fingerprint string, preFence WriteFe
 			return t.cfg, WriteFence{}, false
 		}
 	}
-	rec := t.getOrCreateLocked(authID)
+	// Only bump inventoryVersion when adopting outside a reconciliation listing
+	// (ListSeq == 0) so reconciliation discovering an untracked account from its
+	// own listing does not prevent its own Prune from removing deleted accounts.
+	rec := t.getOrCreateWithBumpLocked(authID, preFence.ListSeq == 0)
 	if preFence.CredVersion == 0 && rec.keyFingerprint != "" && rec.keyFingerprint != fingerprint {
 		return t.cfg, WriteFence{}, false
 	}
@@ -662,14 +665,13 @@ func (t *Tracker) ReleaseReservation(authID, resID string, fence WriteFence, fin
 		if finishedAt.After(rec.watermark) {
 			rec.watermark = finishedAt
 		}
-		// Only debit if the last snapshot was taken BEFORE create started, OR if
-		// a mid-create snapshot showed zero in-flight jobs/designs (proving it did
-		// not already include this job's hold). Never overwrite non-available states
-		// such as StateHeld, StateConcurrencyLimited, StateUnauthorized, or StateDisabled.
-		snapshotCoversJob := !rec.state.LastCheckedAt.IsZero() &&
-			!rec.state.LastCheckedAt.Before(entry.startedAt) &&
-			(rec.state.ActiveJobs > 0 || rec.state.InFlightDesigns > 0)
-		if rec.state.State != StateUnknown && !rec.state.BillingExempt && !snapshotCoversJob {
+		// Only debit locally if the last snapshot was taken BEFORE create started
+		// (so the server could not have already completed/charged or held this job).
+		// When a mid-create snapshot exists, post-release refreshAccountAsync reconciles
+		// the exact balance without risking a double-debit. Never overwrite non-available
+		// states such as StateHeld, StateConcurrencyLimited, StateUnauthorized, or StateDisabled.
+		if rec.state.State != StateUnknown && !rec.state.BillingExempt &&
+			(rec.state.LastCheckedAt.IsZero() || rec.state.LastCheckedAt.Before(entry.startedAt)) {
 			cost := rec.state.EstimatedPerDesignUSD
 			if cost <= 0 {
 				cost = 0.60
@@ -952,17 +954,18 @@ func (t *Tracker) PickCandidate(candidates []Candidate, mixedProviders bool, now
 
 func (t *Tracker) effectiveStateLocked(rec *accountRecord, now time.Time) AccountState {
 	eff := rec.state
-	uncounted := 0
+	definitelyUncounted := 0
+	possiblyCounted := 0
 	activeCount := 0
 	for _, entry := range rec.reservations {
 		if entry.epoch != t.epoch || entry.credVersion != rec.credVersion {
 			continue
 		}
 		activeCount++
-		if entry.acceptedAt.IsZero() || rec.state.LastCheckedAt.IsZero() ||
-			rec.state.LastCheckedAt.Before(entry.startedAt) ||
-			(rec.state.ActiveJobs == 0 && rec.state.InFlightDesigns == 0) {
-			uncounted++
+		if entry.acceptedAt.IsZero() || rec.state.LastCheckedAt.IsZero() || rec.state.LastCheckedAt.Before(entry.startedAt) {
+			definitelyUncounted++
+		} else {
+			possiblyCounted++
 		}
 	}
 	eff.LocalReservations = activeCount
@@ -977,18 +980,30 @@ func (t *Tracker) effectiveStateLocked(rec *accountRecord, now time.Time) Accoun
 		}
 	}
 
-	if uncounted > 0 && eff.State != StateUnknown {
+	// At most rec.state.ActiveJobs / InFlightDesigns of possiblyCounted can
+	// already be reflected in the snapshot; any excess must still be counted
+	// locally so a partial snapshot can never reopen a reserved slot.
+	uncountedJobs := definitelyUncounted
+	if possiblyCounted > eff.ActiveJobs {
+		uncountedJobs += possiblyCounted - eff.ActiveJobs
+	}
+	uncountedDesigns := definitelyUncounted
+	if possiblyCounted > eff.InFlightDesigns {
+		uncountedDesigns += possiblyCounted - eff.InFlightDesigns
+	}
+
+	if eff.State != StateUnknown && (uncountedJobs > 0 || uncountedDesigns > 0) {
 		cost := eff.EstimatedPerDesignUSD
 		if cost <= 0 {
 			cost = 0.60
 		}
-		eff.ActiveJobs += uncounted
-		eff.InFlightDesigns += uncounted
-		if !eff.BillingExempt {
-			eff.HeldUSD = roundCents(eff.HeldUSD + float64(uncounted)*cost)
-			eff.AvailableUSD = roundCents(math.Max(0, eff.AvailableUSD-float64(uncounted)*cost))
-			if eff.DesignsLeft > uncounted {
-				eff.DesignsLeft -= uncounted
+		eff.ActiveJobs += uncountedJobs
+		eff.InFlightDesigns += uncountedDesigns
+		if !eff.BillingExempt && uncountedDesigns > 0 {
+			eff.HeldUSD = roundCents(eff.HeldUSD + float64(uncountedDesigns)*cost)
+			eff.AvailableUSD = roundCents(math.Max(0, eff.AvailableUSD-float64(uncountedDesigns)*cost))
+			if eff.DesignsLeft > uncountedDesigns {
+				eff.DesignsLeft -= uncountedDesigns
 			} else {
 				eff.DesignsLeft = 0
 			}
@@ -1095,6 +1110,10 @@ func (t *Tracker) isFencedByPruneLocked(authID string, fence WriteFence) bool {
 }
 
 func (t *Tracker) getOrCreateLocked(authID string) *accountRecord {
+	return t.getOrCreateWithBumpLocked(authID, true)
+}
+
+func (t *Tracker) getOrCreateWithBumpLocked(authID string, bumpInventory bool) *accountRecord {
 	rec, ok := t.accounts[authID]
 	if !ok {
 		rec = &accountRecord{
@@ -1107,7 +1126,9 @@ func (t *Tracker) getOrCreateLocked(authID string) *accountRecord {
 		}
 		t.accounts[authID] = rec
 		delete(t.tombstones, authID)
-		t.inventoryVersion++
+		if bumpInventory {
+			t.inventoryVersion++
+		}
 	}
 	return rec
 }

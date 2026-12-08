@@ -99,6 +99,16 @@ func ParseStoredAuth(raw []byte) (StoredAuth, bool, error) {
 	if !strings.EqualFold(strings.TrimSpace(authType), ProviderID) {
 		return StoredAuth{}, false, nil
 	}
+	apiKeyAliases := 0
+	for k := range envelope {
+		lk := strings.ToLower(strings.TrimSpace(k))
+		if lk == "api_key" || lk == "api-key" || lk == "apikey" {
+			apiKeyAliases++
+		}
+	}
+	if apiKeyAliases > 1 {
+		return StoredAuth{}, true, errors.New("juice auth JSON must not contain duplicate api_key fields")
+	}
 	var auth StoredAuth
 	if err := json.Unmarshal(raw, &auth); err != nil {
 		return StoredAuth{}, true, fmt.Errorf("invalid juice auth JSON: %w", err)

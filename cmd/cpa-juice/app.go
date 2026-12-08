@@ -728,6 +728,7 @@ func (a *application) handleAuthRefresh(raw []byte) []byte {
 		})
 	}
 	if needsAdopt {
+		obsStartedAt := fence.StartedAt
 		adoptedCfg, adoptedFence, adopted := a.tracker.AdoptVerifiedKey(req.AuthID, fp, fence, a.now())
 		if !adopted {
 			return errorEnvelope(&pluginabi.Error{
@@ -736,6 +737,7 @@ func (a *application) handleAuthRefresh(raw []byte) []byte {
 				HTTPStatus: http.StatusConflict,
 			})
 		}
+		adoptedFence.CheckedAt = obsStartedAt
 		cfg = adoptedCfg
 		fence = adoptedFence
 	}
@@ -1950,6 +1952,18 @@ func (a *application) refreshAllAccounts(baseCtx context.Context) (int, []string
 		ctx, cancel := context.WithTimeout(baseCtx, 15*time.Second)
 		snap, err := client.GetAccount(ctx, apiKey)
 		cancel()
+		// Re-verify the auth file on disk still holds the same key before committing
+		// quota/error state so a file deleted or rotated during GetAccount is skipped.
+		if strings.TrimSpace(t.entry.Path) != "" {
+			afterRaw, readErr := a.readAuthJSON(t.entry)
+			if readErr != nil {
+				continue
+			}
+			afterKey, _, keyErr := juice.ExtractAPIKey(afterRaw)
+			if keyErr != nil || juice.KeyFingerprint(afterKey) != fp {
+				continue
+			}
+		}
 		if err != nil {
 			var apiErr *juice.APIError
 			if errors.As(err, &apiErr) {
