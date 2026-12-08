@@ -2143,6 +2143,9 @@ func (a *application) verifyCommittedKey(authID, fingerprint string) bool {
 		if id != authID {
 			continue
 		}
+		if f.Disabled {
+			return false
+		}
 		rawJSON, err := a.readAuthJSON(f)
 		if err != nil {
 			return false

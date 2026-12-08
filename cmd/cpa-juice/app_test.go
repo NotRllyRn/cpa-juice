@@ -1631,4 +1631,8 @@ func TestRound17PlaygroundSlotMidPostDebitDupNullLegacyProxyAndRollbackResume(t 
 	if sum := aDis.tracker.Summary(time.Now()); sum.TotalAccounts != 0 {
 		t.Fatalf("duplicate add put disabled CPA credential back in pool totals: %+v", sum)
 	}
+	// Disabled credential must also be rejected by verifyCommittedKey so quota.fetch/reset cannot re-add it to pool totals.
+	if aDis.verifyCommittedKey("dis.json", juice.KeyFingerprint("ms_live_disabled_key_12345")) {
+		t.Fatal("verifyCommittedKey accepted disabled CPA credential")
+	}
 }
