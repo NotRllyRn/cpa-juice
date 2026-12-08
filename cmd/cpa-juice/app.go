@@ -445,7 +445,11 @@ func (a *application) handleAuthParse(raw []byte) []byte {
 	if label == "" {
 		label = juice.SanitizeKeyPrefix(stored.APIKey)
 	}
-	storageBytes, _ := json.Marshal(stored)
+	// Preserve raw auth JSON verbatim so CPA-managed fields (prefix, excluded_models, etc.)
+	// survive auth.refresh persistence, and expose the non-secret key fingerprint in
+	// Attributes["api_key"] (with auth_kind=oauth) so CPA bumps CredentialVersion on key rotation.
+	storageBytes := append([]byte(nil), req.RawJSON...)
+	fp := juice.KeyFingerprint(stored.APIKey)
 
 	return okEnvelope(pluginapi.AuthParseResponse{
 		Handled: true,
@@ -461,6 +465,8 @@ func (a *application) handleAuthParse(raw []byte) []byte {
 			},
 			Attributes: map[string]string{
 				"key_prefix": juice.SanitizeKeyPrefix(stored.APIKey),
+				"api_key":    fp,
+				"auth_kind":  "oauth",
 			},
 		},
 	})
@@ -535,7 +541,14 @@ func (a *application) handleAuthRefresh(raw []byte) []byte {
 		}
 		return errorEnvelope(juice.MapErrorToPluginError(err, cfg, false))
 	}
-	st, _ := a.tracker.RecordAccount(req.AuthID, snap.Auth.Name, prefix, fp, snap, fence, a.now())
+	st, accepted := a.tracker.RecordAccount(req.AuthID, snap.Auth.Name, prefix, fp, snap, fence, a.now())
+	if !accepted {
+		return errorEnvelope(&pluginabi.Error{
+			Code:       pluginabi.ErrorCodeRequestScoped,
+			Message:    "auth refresh superseded by newer credential state",
+			HTTPStatus: http.StatusConflict,
+		})
+	}
 	meta := map[string]any{
 		"key_prefix":    st.KeyPrefix,
 		"balance_usd":   st.BalanceUSD,
@@ -544,13 +557,20 @@ func (a *application) handleAuthRefresh(raw []byte) []byte {
 		"active_jobs":   st.ActiveJobs,
 		"enabled":       st.Enabled,
 	}
+	attrs := make(map[string]string, len(req.Attributes)+3)
+	for k, v := range req.Attributes {
+		attrs[k] = v
+	}
+	attrs["key_prefix"] = st.KeyPrefix
+	attrs["api_key"] = fp
+	attrs["auth_kind"] = "oauth"
 	return okEnvelope(pluginapi.AuthRefreshResponse{
 		Auth: pluginapi.AuthData{
 			Provider:         juice.ProviderID,
 			ID:               req.AuthID,
 			StorageJSON:      req.StorageJSON,
 			Metadata:         meta,
-			Attributes:       req.Attributes,
+			Attributes:       attrs,
 			NextRefreshAfter: a.now().Add(cfg.QuotaCacheTTL()),
 		},
 		NextRefreshAfter: a.now().Add(cfg.QuotaCacheTTL()),
@@ -1525,20 +1545,33 @@ func (a *application) handleAddAccount(baseCtx context.Context, body []byte) []b
 	if chmodErr != nil || writeErr != nil || syncErr != nil || closeErr != nil {
 		return mgmtJSON(http.StatusInternalServerError, map[string]string{"error": "failed to write temporary auth file"})
 	}
+	// Hold a.mu.RLock across the final epoch check and atomic publish so
+	// plugin.reconfigure cannot change base_url between verification and publish.
+	a.mu.RLock()
+	if origEpoch != a.tracker.Epoch() {
+		a.mu.RUnlock()
+		return mgmtJSON(http.StatusConflict, map[string]string{"error": "plugin configuration changed while saving account; retry"})
+	}
+	var publishErr error
 	if !input.Replace {
-		if err := os.Link(tmpPath, candidatePath); err != nil {
-			if os.IsExist(err) {
-				return mgmtJSON(http.StatusConflict, map[string]string{
-					"error": fmt.Sprintf("file %s already exists on disk; set replace=true to overwrite", fileName),
-				})
-			}
+		publishErr = os.Link(tmpPath, candidatePath)
+	} else {
+		publishErr = os.Rename(tmpPath, candidatePath)
+		if publishErr == nil {
+			cleanupTmp = false
+		}
+	}
+	a.mu.RUnlock()
+	if publishErr != nil {
+		if !input.Replace && os.IsExist(publishErr) {
+			return mgmtJSON(http.StatusConflict, map[string]string{
+				"error": fmt.Sprintf("file %s already exists on disk; set replace=true to overwrite", fileName),
+			})
+		}
+		if !input.Replace {
 			return mgmtJSON(http.StatusInternalServerError, map[string]string{"error": "failed to publish auth file atomically"})
 		}
-	} else {
-		if err := os.Rename(tmpPath, candidatePath); err != nil {
-			return mgmtJSON(http.StatusInternalServerError, map[string]string{"error": "failed to replace auth file atomically"})
-		}
-		cleanupTmp = false
+		return mgmtJSON(http.StatusInternalServerError, map[string]string{"error": "failed to replace auth file atomically"})
 	}
 
 	var st juice.AccountState

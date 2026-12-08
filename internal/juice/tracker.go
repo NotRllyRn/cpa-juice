@@ -93,6 +93,7 @@ type WriteFence struct {
 	Epoch       uint64
 	CredVersion uint64
 	PruneSeq    uint64
+	ListSeq     uint64
 	StartedAt   time.Time
 }
 
@@ -244,23 +245,30 @@ func (t *Tracker) BeginRefreshObservation(authID string, expectedListSeq uint64,
 		Epoch:       t.epoch,
 		CredVersion: credVer,
 		PruneSeq:    t.pruneSeq,
+		ListSeq:     expectedListSeq,
 		StartedAt:   now,
 	}, true
 }
 
 // AdoptKeyWithFence validates that a delayed host.auth.get read has not been
-// superseded by a newer epoch, prune, credential version, or watermark before
-// adopting its fingerprint during reconciliation.
+// superseded by a newer epoch, inventory listing, prune, credential version,
+// or watermark before adopting its fingerprint during reconciliation.
 func (t *Tracker) AdoptKeyWithFence(authID, fingerprint string, preFence WriteFence, now time.Time) (Config, WriteFence, bool) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	if preFence.Epoch != 0 && preFence.Epoch != t.epoch {
 		return t.cfg, WriteFence{}, false
 	}
+	if preFence.ListSeq != 0 && preFence.ListSeq != t.lastListSeq {
+		return t.cfg, WriteFence{}, false
+	}
 	if t.isFencedByPruneLocked(authID, preFence) {
 		return t.cfg, WriteFence{}, false
 	}
 	rec := t.getOrCreateLocked(authID)
+	if preFence.CredVersion == 0 && rec.keyFingerprint != "" && rec.keyFingerprint != fingerprint {
+		return t.cfg, WriteFence{}, false
+	}
 	if preFence.CredVersion != 0 && preFence.CredVersion < rec.credVersion {
 		return t.cfg, WriteFence{}, false
 	}
@@ -279,6 +287,9 @@ func (t *Tracker) AdoptKeyWithFence(authID, fingerprint string, preFence WriteFe
 		}
 	} else if fingerprint != "" && rec.keyFingerprint == "" {
 		rec.keyFingerprint = fingerprint
+		if now.After(rec.watermark) {
+			rec.watermark = now
+		}
 	}
 	return t.cfg, WriteFence{
 		Epoch:       t.epoch,

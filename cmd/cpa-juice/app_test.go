@@ -513,3 +513,78 @@ func TestRound7RotationFenceReplacementAndStaleRefreshNoResurrect(t *testing.T) 
 		t.Fatal("stale refresh resurrected deleted-B.json")
 	}
 }
+
+func TestRound8ParsePreserveFieldsStaleRefreshRejectAndAdoptListSeq(t *testing.T) {
+	// 1. auth.parse preserves extra CPA fields (prefix, excluded_models) and exposes non-secret api_key fingerprint + auth_kind=oauth.
+	a := newApplication(func(method string, payload any, dst any) error { return nil })
+	defer a.stop()
+	rawAuth := []byte(`{"type":"juice","api_key":"ms_live_keep_fields_123456","label":"acct","prefix":"custom-pfx","excluded_models":["juice-latest"]}`)
+	parseEnv := callApp(t, a, pluginabi.MethodAuthParse, pluginapi.AuthParseRequest{
+		FileName: "acct.json",
+		Provider: "juice",
+		RawJSON:  rawAuth,
+	})
+	var pResp pluginapi.AuthParseResponse
+	if !parseEnv.OK || json.Unmarshal(parseEnv.Result, &pResp) != nil || !pResp.Handled {
+		t.Fatalf("auth.parse failed: ok=%v err=%+v", parseEnv.OK, parseEnv.Error)
+	}
+	if !strings.Contains(string(pResp.Auth.StorageJSON), `"excluded_models":["juice-latest"]`) ||
+		!strings.Contains(string(pResp.Auth.StorageJSON), `"prefix":"custom-pfx"`) {
+		t.Fatalf("auth.parse stripped CPA fields from StorageJSON: %s", string(pResp.Auth.StorageJSON))
+	}
+	wantFP := juice.KeyFingerprint("ms_live_keep_fields_123456")
+	if pResp.Auth.Attributes["api_key"] != wantFP || pResp.Auth.Attributes["auth_kind"] != "oauth" {
+		t.Fatalf("expected Attributes api_key=%s auth_kind=oauth, got %+v", wantFP, pResp.Auth.Attributes)
+	}
+
+	// 2. Older reconciliation (ListSeq=1, CredVersion=0) must NOT roll back newer refresh (ListSeq=2) that adopted B.
+	tr := juice.NewTracker(juice.DefaultConfig())
+	now := time.Now()
+	_, seq1, _ := tr.BeginInventorySnapshot()
+	pre1, ok1 := tr.BeginRefreshObservation("untracked.json", seq1, now)
+	if !ok1 || pre1.CredVersion != 0 {
+		t.Fatalf("expected untracked preFence with CredVersion=0, got ok=%v fence=%+v", ok1, pre1)
+	}
+	_, seq2, _ := tr.BeginInventorySnapshot()
+	pre2, ok2 := tr.BeginRefreshObservation("untracked.json", seq2, now.Add(time.Second))
+	if !ok2 {
+		t.Fatal("expected seq2 observation to succeed")
+	}
+	if _, _, adopted2 := tr.AdoptKeyWithFence("untracked.json", "fp-B", pre2, now.Add(time.Second)); !adopted2 {
+		t.Fatal("expected seq2 to adopt fp-B")
+	}
+	// Delayed seq1 tries to adopt fp-A -> MUST be rejected!
+	if _, _, adopted1 := tr.AdoptKeyWithFence("untracked.json", "fp-A", pre1, now.Add(2*time.Second)); adopted1 {
+		t.Fatal("older reconciliation rolled back newly adopted fp-B to fp-A")
+	}
+
+	// 3. Stale auth.refresh must return 409 Conflict instead of returning stale StorageJSON.
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"jsonrpc":"2.0","id":1,"result":{"structuredContent":{"auth":{"type":"api_key","id":"k1","name":"old","prefix":"ms_live_old"},"enabled":true,"active_jobs":0,"limits":{"max_active_jobs":12},"credits":{"available_usd":3,"balance_usd":3,"held_usd":0,"in_flight_designs":0,"estimated_per_design_usd":0.6,"designs_left":5,"billing_exempt":false}}}}`))
+	}))
+	defer srv.Close()
+	aRef := newApplication(func(method string, payload any, dst any) error {
+		switch method {
+		case pluginabi.MethodHostAuthList:
+			return json.Unmarshal([]byte(`{"files":[{"id":"rot.json","name":"rot.json","provider":"juice","type":"juice","auth_index":"idx-1"}]}`), dst)
+		case pluginabi.MethodHostAuthGet:
+			return json.Unmarshal([]byte(`{"json":{"type":"juice","api_key":"ms_live_newer_key_9999999"}}`), dst)
+		}
+		return nil
+	})
+	defer aRef.stop()
+	_ = callApp(t, aRef, pluginabi.MethodPluginRegister, map[string]any{
+		"schema_version": pluginabi.SchemaVersion,
+		"config_yaml":    []byte("enabled: true\nbase_url: " + srv.URL + "\n"),
+	})
+	aRef.tracker.RecordAuthoritativeKey("rot.json", juice.KeyFingerprint("ms_live_newer_key_9999999"), time.Now())
+	refEnv := callApp(t, aRef, pluginabi.MethodAuthRefresh, pluginapi.AuthRefreshRequest{
+		AuthID:       "rot.json",
+		AuthProvider: "juice",
+		StorageJSON:  []byte(`{"type":"juice","api_key":"ms_live_stale_old_key_1234"}`),
+	})
+	if refEnv.OK || refEnv.Error == nil || refEnv.Error.HTTPStatus != http.StatusConflict {
+		t.Fatalf("expected 409 Conflict for stale auth.refresh, got ok=%v err=%+v", refEnv.OK, refEnv.Error)
+	}
+}
