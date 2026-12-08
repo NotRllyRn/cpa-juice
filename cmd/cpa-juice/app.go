@@ -510,16 +510,16 @@ func (a *application) handleAuthParse(raw []byte) []byte {
 	if err := validateJuiceProvider(req.Provider); err != nil {
 		return okEnvelope(pluginapi.AuthParseResponse{Handled: false})
 	}
-	if len(req.RawJSON) > 512<<10 {
-		return errorEnvelope(&pluginabi.Error{
-			Code:       pluginabi.ErrorCodeRequestScoped,
-			Message:    "Juice auth file exceeds 512 KiB limit",
-			HTTPStatus: http.StatusBadRequest,
-		})
-	}
 	stored, matched, err := juice.ParseStoredAuth(req.RawJSON)
 	if !matched {
 		return okEnvelope(pluginapi.AuthParseResponse{Handled: false})
+	}
+	if len(req.RawJSON) > 64<<10 {
+		return errorEnvelope(&pluginabi.Error{
+			Code:       pluginabi.ErrorCodeRequestScoped,
+			Message:    "Juice auth file exceeds 64 KiB limit",
+			HTTPStatus: http.StatusBadRequest,
+		})
 	}
 	if err != nil {
 		return errorEnvelope(&pluginabi.Error{
@@ -837,12 +837,22 @@ func (a *application) handleAuthRefresh(raw []byte) []byte {
 		postStatus := a.inspectCommittedKey(req.AuthID, fp)
 		if postStatus == committedAuthDisabled {
 			trackInPool = false
-		} else if postStatus != committedAuthActive && !(wasPending && postStatus == committedAuthNotFound && a.tracker.IsPendingRegistration(req.AuthID, a.now())) {
-			return errorEnvelope(&pluginabi.Error{
-				Code:       pluginabi.ErrorCodeRequestScoped,
-				Message:    "auth refresh superseded by newer or deleted credential",
-				HTTPStatus: http.StatusConflict,
-			})
+		} else if postStatus != committedAuthActive {
+			if wasPending && postStatus == committedAuthNotFound && a.tracker.IsPendingRegistration(req.AuthID, a.now()) {
+				if _, okDisk := a.verifyPendingDiskFile(req.AuthID, fp); !okDisk {
+					return errorEnvelope(&pluginabi.Error{
+						Code:       pluginabi.ErrorCodeRequestScoped,
+						Message:    "auth refresh superseded by newer or deleted credential",
+						HTTPStatus: http.StatusConflict,
+					})
+				}
+			} else {
+				return errorEnvelope(&pluginabi.Error{
+					Code:       pluginabi.ErrorCodeRequestScoped,
+					Message:    "auth refresh superseded by newer or deleted credential",
+					HTTPStatus: http.StatusConflict,
+				})
+			}
 		}
 	}
 	if trackInPool && needsAdopt {
@@ -970,13 +980,25 @@ func (a *application) handleModelsForAuth(raw []byte) []byte {
 			if canTrack && (needsAdopt || a.tracker.ShouldRefresh(req.AuthID, a.now())) {
 				snap, accErr := client.GetAccount(ctx, apiKey)
 				postStatus, postProxy := a.inspectCommittedKeyWithProxy(req.AuthID, fp)
-				if a.host != nil && postStatus != committedAuthActive && !(wasPending && postStatus == committedAuthNotFound && a.tracker.IsPendingRegistration(req.AuthID, a.now())) {
-					return okEnvelope(pluginapi.ModelResponse{
-						Provider: juice.ProviderID,
-						Models:   staticJuiceModels(),
-					})
+				stillTrack := true
+				if a.host != nil && postStatus != committedAuthActive {
+					if wasPending && postStatus == committedAuthNotFound && a.tracker.IsPendingRegistration(req.AuthID, a.now()) {
+						diskProxy, okDisk := a.verifyPendingDiskFile(req.AuthID, fp)
+						if !okDisk {
+							return okEnvelope(pluginapi.ModelResponse{Provider: juice.ProviderID, Models: staticJuiceModels()})
+						}
+						postProxy = diskProxy
+					} else {
+						return okEnvelope(pluginapi.ModelResponse{
+							Provider: juice.ProviderID,
+							Models:   staticJuiceModels(),
+						})
+					}
 				}
-				if a.host != nil && postStatus == committedAuthActive && strings.TrimSpace(postProxy) != strings.TrimSpace(proxyURL) {
+				if a.host != nil && strings.TrimSpace(postProxy) != strings.TrimSpace(proxyURL) {
+					// Proxy changed during GetAccount: do not commit result from the
+					// superseded proxy, and switch to the new proxy for GetModels.
+					stillTrack = false
 					updatedClient, cErr := a.newClient(cfg, postProxy, req.Host.ProxyURL, true)
 					if cErr != nil {
 						return okEnvelope(pluginapi.ModelResponse{
@@ -986,7 +1008,6 @@ func (a *application) handleModelsForAuth(raw []byte) []byte {
 					}
 					client = updatedClient
 				}
-				stillTrack := true
 				if stillTrack {
 					if needsAdopt {
 						obsStartedAt := fence.StartedAt
@@ -1849,10 +1870,10 @@ func (a *application) handleQuotaFetch(raw []byte) []byte {
 
 	snap, err := client.GetAccount(ctx, apiKey)
 	if a.host != nil {
-		// Always re-check committed key identity & disabled state after GetAccount
-		// (even for initially disabled reads) so a key rotation or deletion in
+		// Always re-check committed key identity, proxy, & disabled state after GetAccount
+		// (even for initially disabled reads) so a key rotation, proxy edit, or deletion in
 		// flight never returns the previous key's balance or mutates pool totals.
-		postStatus := a.inspectCommittedKey(req.AuthID, fp)
+		postStatus, postProxy := a.inspectCommittedKeyWithProxy(req.AuthID, fp)
 		if postStatus == committedAuthKeyMismatch || postStatus == committedAuthDisabledMismatch {
 			return errorEnvelope(&pluginabi.Error{
 				Code:       pluginabi.ErrorCodeRequestScoped,
@@ -1862,7 +1883,26 @@ func (a *application) handleQuotaFetch(raw []byte) []byte {
 		}
 		if postStatus == committedAuthDisabled {
 			trackInPool = false
-		} else if postStatus != committedAuthActive && !(wasPending && postStatus == committedAuthNotFound && a.tracker.IsPendingRegistration(req.AuthID, a.now())) {
+		} else if postStatus != committedAuthActive {
+			if wasPending && postStatus == committedAuthNotFound && a.tracker.IsPendingRegistration(req.AuthID, a.now()) {
+				diskProxy, okDisk := a.verifyPendingDiskFile(req.AuthID, fp)
+				if !okDisk {
+					return errorEnvelope(&pluginabi.Error{
+						Code:       pluginabi.ErrorCodeRequestScoped,
+						Message:    "quota fetch superseded by configuration or credential change; retry",
+						HTTPStatus: http.StatusConflict,
+					})
+				}
+				postProxy = diskProxy
+			} else {
+				return errorEnvelope(&pluginabi.Error{
+					Code:       pluginabi.ErrorCodeRequestScoped,
+					Message:    "quota fetch superseded by configuration or credential change; retry",
+					HTTPStatus: http.StatusConflict,
+				})
+			}
+		}
+		if trackInPool && strings.TrimSpace(postProxy) != strings.TrimSpace(proxyURL) {
 			return errorEnvelope(&pluginabi.Error{
 				Code:       pluginabi.ErrorCodeRequestScoped,
 				Message:    "quota fetch superseded by configuration or credential change; retry",
@@ -2009,18 +2049,37 @@ func (a *application) handleQuotaReset(raw []byte) []byte {
 	defer cancel()
 
 	snap, err := client.GetAccount(ctx, apiKey)
-	postStatus := a.inspectCommittedKey(req.AuthID, fp)
+	postStatus, postProxy := a.inspectCommittedKeyWithProxy(req.AuthID, fp)
 	if postStatus == committedAuthDisabled {
 		return okEnvelope(pluginapi.QuotaResetResponse{
 			Success: false,
 			Message: "credential is disabled in CPA",
 		})
 	}
-	if a.host != nil && postStatus != committedAuthActive && !(wasPending && postStatus == committedAuthNotFound && a.tracker.IsPendingRegistration(req.AuthID, a.now())) {
-		return okEnvelope(pluginapi.QuotaResetResponse{
-			Success: false,
-			Message: "refresh was superseded by newer account state; retry",
-		})
+	if a.host != nil {
+		if postStatus != committedAuthActive {
+			if wasPending && postStatus == committedAuthNotFound && a.tracker.IsPendingRegistration(req.AuthID, a.now()) {
+				diskProxy, okDisk := a.verifyPendingDiskFile(req.AuthID, fp)
+				if !okDisk {
+					return okEnvelope(pluginapi.QuotaResetResponse{
+						Success: false,
+						Message: "refresh was superseded by newer account state; retry",
+					})
+				}
+				postProxy = diskProxy
+			} else {
+				return okEnvelope(pluginapi.QuotaResetResponse{
+					Success: false,
+					Message: "refresh was superseded by newer account state; retry",
+				})
+			}
+		}
+		if strings.TrimSpace(postProxy) != strings.TrimSpace(proxyURL) {
+			return okEnvelope(pluginapi.QuotaResetResponse{
+				Success: false,
+				Message: "refresh was superseded by newer account state; retry",
+			})
+		}
 	}
 	if needsAdopt {
 		obsStartedAt := fence.StartedAt
@@ -2377,6 +2436,14 @@ func (a *application) handleAddAccount(baseCtx context.Context, body []byte) []b
 				if !isPathWithinDir(p, authDir) {
 					return mgmtJSON(http.StatusConflict, map[string]string{"error": "CPA auth directory changed while saving account; retry"})
 				}
+				if input.Replace && proxyURL == "" && normalizeDirPath(p) == normalizeDirPath(candidatePath) {
+					if rawExist, rErr := a.readAuthJSON(f); rErr == nil {
+						if parsedExist, isJuiceExist, pErr := juice.ParseStoredAuth(rawExist); pErr == nil && isJuiceExist &&
+							juice.KeyFingerprint(parsedExist.APIKey) == fp && strings.TrimSpace(parsedExist.ProxyURL) != "" {
+							return mgmtJSON(http.StatusConflict, map[string]string{"error": "account was uploaded concurrently with a saved proxy; retry"})
+						}
+					}
+				}
 			}
 		}
 	}
@@ -2630,10 +2697,16 @@ func (a *application) refreshAllAccounts(baseCtx context.Context) (int, []string
 				}
 				continue
 			}
-			afterKey, _, keyErr := juice.ExtractAPIKey(afterRaw)
-			if keyErr != nil || juice.KeyFingerprint(afterKey) != fp {
+			afterParsed, isJuiceAfter, keyErr := juice.ParseStoredAuth(afterRaw)
+			if keyErr != nil || !isJuiceAfter || juice.KeyFingerprint(afterParsed.APIKey) != fp {
 				continue
 			}
+			if afterParsed.Disabled {
+				a.tracker.ClearPendingRegistrationIfFingerprint(t.authID, fp)
+				delete(known, t.authID)
+				continue
+			}
+			postProxy = afterParsed.ProxyURL
 		}
 		a.mu.RLock()
 		if a.stopping || !a.hasValidConfig || !a.cfg.Enabled || a.awaitingHostSummary ||
@@ -2786,8 +2859,16 @@ func (a *application) refreshAccountAsync(cfg juice.Config, origFence juice.Writ
 		ctx, cancel := context.WithTimeout(workerCtx, 15*time.Second)
 		defer cancel()
 		snap, err := client.GetAccount(ctx, apiKey)
-		if a.host != nil && a.inspectCommittedKey(authID, fp) != committedAuthActive {
-			return
+		if a.host != nil {
+			postStatus, postProxy := a.inspectCommittedKeyWithProxy(authID, fp)
+			if postStatus != committedAuthActive {
+				return
+			}
+			postCfg, postEpoch, postHostProxy, postAwaiting, _, postOp := a.operationalHostSnapshot()
+			if !postOp || postAwaiting || (origFence.Epoch != 0 && origFence.Epoch != postEpoch) ||
+				a.resolveProxyURL(postCfg, postProxy, postHostProxy, true) != freshProxy {
+				return
+			}
 		}
 		if err != nil {
 			var apiErr *juice.APIError
