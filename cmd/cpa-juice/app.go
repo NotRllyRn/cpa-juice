@@ -1083,7 +1083,7 @@ func (a *application) handleExecutorExecute(raw []byte) []byte {
 		var ambig *juice.AmbiguousCreateError
 		if errors.As(err, &ambig) {
 			var wrappedAPI *juice.APIError
-			if errors.As(ambig, &wrappedAPI) && wrappedAPI.HTTPStatus == http.StatusTooManyRequests && wrappedAPI.WireCode == "TOO_MANY_REQUESTS" {
+			if errors.As(ambig, &wrappedAPI) {
 				a.tracker.RecordAPIError(req.AuthID, fp, wrappedAPI, fence, a.now())
 			}
 			a.tracker.MarkReservationAccepted(req.AuthID, resID, fence, a.now())
@@ -1093,7 +1093,9 @@ func (a *application) handleExecutorExecute(raw []byte) []byte {
 		var apiErr *juice.APIError
 		if errors.As(err, &apiErr) {
 			a.tracker.RecordAPIError(req.AuthID, fp, apiErr, fence, a.now())
-			if apiErr.HTTPStatus == http.StatusPaymentRequired && apiErr.WireCode == "INSUFFICIENT_FUNDS" {
+			if (apiErr.HTTPStatus == http.StatusPaymentRequired && apiErr.WireCode == "INSUFFICIENT_FUNDS") ||
+				(apiErr.HTTPStatus == http.StatusUnauthorized && apiErr.WireCode == "UNAUTHORIZED") ||
+				(apiErr.HTTPStatus == http.StatusForbidden && apiErr.WireCode == "PLATFORM_ACCESS_DISABLED") {
 				shouldRefresh = true
 			}
 		}
@@ -1290,7 +1292,7 @@ func (a *application) handleExecutorExecuteStream(raw []byte) []byte {
 		var ambig *juice.AmbiguousCreateError
 		if errors.As(err, &ambig) {
 			var wrappedAPI *juice.APIError
-			if errors.As(ambig, &wrappedAPI) && wrappedAPI.HTTPStatus == http.StatusTooManyRequests && wrappedAPI.WireCode == "TOO_MANY_REQUESTS" {
+			if errors.As(ambig, &wrappedAPI) {
 				a.tracker.RecordAPIError(req.AuthID, fp, wrappedAPI, fence, a.now())
 			}
 			a.tracker.MarkReservationAccepted(req.AuthID, resID, fence, a.now())
@@ -1300,7 +1302,9 @@ func (a *application) handleExecutorExecuteStream(raw []byte) []byte {
 		var apiErr *juice.APIError
 		if errors.As(err, &apiErr) {
 			a.tracker.RecordAPIError(req.AuthID, fp, apiErr, fence, a.now())
-			if apiErr.HTTPStatus == http.StatusPaymentRequired && apiErr.WireCode == "INSUFFICIENT_FUNDS" {
+			if (apiErr.HTTPStatus == http.StatusPaymentRequired && apiErr.WireCode == "INSUFFICIENT_FUNDS") ||
+				(apiErr.HTTPStatus == http.StatusUnauthorized && apiErr.WireCode == "UNAUTHORIZED") ||
+				(apiErr.HTTPStatus == http.StatusForbidden && apiErr.WireCode == "PLATFORM_ACCESS_DISABLED") {
 				shouldRefreshOnExit = true
 			}
 		}

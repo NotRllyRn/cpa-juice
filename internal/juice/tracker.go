@@ -526,12 +526,17 @@ func (t *Tracker) RecordAPIError(authID, fingerprint string, apiErr *APIError, f
 		}
 	}
 	if !rec.watermark.IsZero() && startedAt.Before(rec.watermark) {
-		// If a 402 INSUFFICIENT_FUNDS loses a watermark race against an overlapping
-		// mid-POST quota snapshot, synchronously block admission until refreshAccountAsync
-		// reconciles the real balance.
-		if apiErr.HTTPStatus == 402 && apiErr.WireCode == "INSUFFICIENT_FUNDS" &&
-			rec.state.State != StateUnauthorized && rec.state.State != StateDisabled {
+		// If an exact 402/401/403 loses a watermark race against an overlapping
+		// mid-POST quota snapshot, synchronously block admission and advance
+		// watermark to now so older in-flight quota reads cannot clear needsReconcile.
+		isActionable := (apiErr.HTTPStatus == 402 && apiErr.WireCode == "INSUFFICIENT_FUNDS") ||
+			(apiErr.HTTPStatus == 401 && apiErr.WireCode == "UNAUTHORIZED") ||
+			(apiErr.HTTPStatus == 403 && apiErr.WireCode == "PLATFORM_ACCESS_DISABLED")
+		if isActionable && rec.state.State != StateUnauthorized && rec.state.State != StateDisabled {
 			rec.needsReconcile = true
+			if now.After(rec.watermark) {
+				rec.watermark = now
+			}
 		}
 		return
 	}
@@ -1047,6 +1052,9 @@ func (t *Tracker) effectiveStateLocked(rec *accountRecord, now time.Time) Accoun
 		if eff.State == StateAvailable {
 			eff.State = StateConcurrencyLimited
 		}
+	}
+	if rec.needsReconcile && eff.State == StateAvailable {
+		eff.State = StateHeld
 	}
 
 	// At most rec.state.ActiveJobs / InFlightDesigns of possiblyCounted can

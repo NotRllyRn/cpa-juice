@@ -1505,6 +1505,18 @@ func TestRound17PlaygroundSlotMidPostDebitDupNullLegacyProxyAndRollbackResume(t 
 	if tr.TryReserve("w402.json", "rAfter402", f402w, now.Add(3*time.Second)) {
 		t.Fatal("402 losing watermark race did not synchronously block admission")
 	}
+	// Effective state & dashboard Summary must report StateHeld (NOT StateAvailable) while needsReconcile is set.
+	if st402, _ := tr.Get("w402.json", now.Add(3*time.Second)); st402.State != juice.StateHeld {
+		t.Fatalf("expected StateHeld while needsReconcile is set, got %s", st402.State)
+	}
+	// Earlier in-flight quota read (started at t+2.5s < t+3s observation of 402) must NOT clear needsReconcile!
+	_, fStaleQ, _ := tr.BeginObservation("w402.json", "fp-w402", now.Add(2500*time.Millisecond))
+	if _, accepted := tr.RecordAccount("w402.json", "w402", "ms_live_w...", "fp-w402", juice.AccountSnapshot{
+		Enabled: true, ActiveJobs: 0, Limits: juice.AccountLimits{MaxActiveJobs: &max2},
+		Credits: juice.AccountCredits{AvailableUSD: 3.0, BalanceUSD: 3.0, EstimatedPerDesignUSD: 0.6, DesignsLeft: 5},
+	}, fStaleQ, now.Add(3500*time.Millisecond)); accepted {
+		t.Fatal("stale quota read started before 402 observation cleared needsReconcile")
+	}
 	// - 401 UNAUTHORIZED clears needsReconcile so revoked key returns 503 auth_unavailable, NOT 429 busy!
 	_, fRev, _ := tr.BeginObservation("w402.json", "fp-w402", now.Add(4*time.Second))
 	tr.RecordAPIError("w402.json", "fp-w402", &juice.APIError{HTTPStatus: 401, Code: "UNAUTHORIZED", WireCode: "UNAUTHORIZED"}, fRev, now.Add(4*time.Second))
