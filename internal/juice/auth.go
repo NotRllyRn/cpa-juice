@@ -1,11 +1,13 @@
 package juice
 
 import (
+	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"path/filepath"
 	"regexp"
 	"strings"
@@ -19,11 +21,12 @@ const ProviderID = "juice"
 var apiKeyPattern = regexp.MustCompile(`^ms_live_[A-Za-z0-9_-]{8,240}$`)
 
 type StoredAuth struct {
-	Type     string `json:"type"`
-	APIKey   string `json:"api_key"`
-	Label    string `json:"label,omitempty"`
-	ProxyURL string `json:"proxy_url,omitempty"`
-	Disabled bool   `json:"disabled,omitempty"`
+	Type           string `json:"type"`
+	APIKey         string `json:"api_key"`
+	Label          string `json:"label,omitempty"`
+	ProxyURL       string `json:"proxy_url,omitempty"`
+	LegacyProxyURL string `json:"proxy-url,omitempty"`
+	Disabled       bool   `json:"disabled,omitempty"`
 }
 
 func ValidateAPIKey(key string) (string, error) {
@@ -80,6 +83,41 @@ func SanitizeKeyPrefix(key string) string {
 	return key[:12] + "..."
 }
 
+// countTopLevelAPIKeyFields streams top-level JSON object keys so exact
+// duplicate keys (e.g. {"api_key":"ms_live_...","api_key":null}) and case/alias
+// duplicates ("API_KEY", "api-key", "apikey") are all detected before map collapse.
+func countTopLevelAPIKeyFields(raw []byte) (int, error) {
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	tok, err := dec.Token()
+	if err != nil {
+		return 0, err
+	}
+	delim, ok := tok.(json.Delim)
+	if !ok || delim != '{' {
+		return 0, errors.New("expected JSON object")
+	}
+	count := 0
+	for dec.More() {
+		keyTok, err := dec.Token()
+		if err != nil {
+			return 0, err
+		}
+		key, ok := keyTok.(string)
+		if !ok {
+			return 0, errors.New("expected string key")
+		}
+		lk := strings.ToLower(strings.TrimSpace(key))
+		if lk == "api_key" || lk == "api-key" || lk == "apikey" {
+			count++
+		}
+		var discard json.RawMessage
+		if err := dec.Decode(&discard); err != nil && err != io.EOF {
+			return 0, err
+		}
+	}
+	return count, nil
+}
+
 func ParseStoredAuth(raw []byte) (StoredAuth, bool, error) {
 	if len(raw) == 0 {
 		return StoredAuth{}, false, nil
@@ -99,12 +137,9 @@ func ParseStoredAuth(raw []byte) (StoredAuth, bool, error) {
 	if !strings.EqualFold(strings.TrimSpace(authType), ProviderID) {
 		return StoredAuth{}, false, nil
 	}
-	apiKeyAliases := 0
-	for k := range envelope {
-		lk := strings.ToLower(strings.TrimSpace(k))
-		if lk == "api_key" || lk == "api-key" || lk == "apikey" {
-			apiKeyAliases++
-		}
+	apiKeyAliases, err := countTopLevelAPIKeyFields(raw)
+	if err != nil {
+		return StoredAuth{}, true, fmt.Errorf("invalid juice auth JSON: %w", err)
 	}
 	if apiKeyAliases > 1 {
 		return StoredAuth{}, true, errors.New("juice auth JSON must not contain duplicate api_key fields")
@@ -117,7 +152,11 @@ func ParseStoredAuth(raw []byte) (StoredAuth, bool, error) {
 	if err != nil {
 		return StoredAuth{}, true, err
 	}
-	proxyURL, err := ValidateProxyURL(auth.ProxyURL)
+	rawProxy := strings.TrimSpace(auth.ProxyURL)
+	if rawProxy == "" {
+		rawProxy = strings.TrimSpace(auth.LegacyProxyURL)
+	}
+	proxyURL, err := ValidateProxyURL(rawProxy)
 	if err != nil {
 		return StoredAuth{}, true, err
 	}
@@ -125,6 +164,7 @@ func ParseStoredAuth(raw []byte) (StoredAuth, bool, error) {
 	auth.APIKey = key
 	auth.Label = strings.TrimSpace(auth.Label)
 	auth.ProxyURL = proxyURL
+	auth.LegacyProxyURL = ""
 	return auth, true, nil
 }
 

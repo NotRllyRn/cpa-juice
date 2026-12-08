@@ -665,13 +665,15 @@ func (t *Tracker) ReleaseReservation(authID, resID string, fence WriteFence, fin
 		if finishedAt.After(rec.watermark) {
 			rec.watermark = finishedAt
 		}
-		// Only debit locally if the last snapshot was taken BEFORE create started
-		// (so the server could not have already completed/charged or held this job).
-		// When a mid-create snapshot exists, post-release refreshAccountAsync reconciles
-		// the exact balance without risking a double-debit. Never overwrite non-available
-		// states such as StateHeld, StateConcurrencyLimited, StateUnauthorized, or StateDisabled.
-		if rec.state.State != StateUnknown && !rec.state.BillingExempt &&
-			(rec.state.LastCheckedAt.IsZero() || rec.state.LastCheckedAt.Before(entry.startedAt)) {
+		// Debit locally if the last snapshot was taken BEFORE create started, OR if
+		// it was taken BEFORE acceptance with zero active/in-flight jobs (proving
+		// Juice had not yet placed the hold when that snapshot ran). Never debit if
+		// LastCheckedAt >= acceptedAt (Juice may have already completed & charged it),
+		// and never overwrite non-available states (Held/Concurrency/Unauthorized/Disabled).
+		shouldDebit := rec.state.LastCheckedAt.IsZero() ||
+			rec.state.LastCheckedAt.Before(entry.startedAt) ||
+			(rec.state.LastCheckedAt.Before(entry.acceptedAt) && rec.state.ActiveJobs == 0 && rec.state.InFlightDesigns == 0)
+		if rec.state.State != StateUnknown && !rec.state.BillingExempt && shouldDebit {
 			cost := rec.state.EstimatedPerDesignUSD
 			if cost <= 0 {
 				cost = 0.60
@@ -962,7 +964,7 @@ func (t *Tracker) effectiveStateLocked(rec *accountRecord, now time.Time) Accoun
 			continue
 		}
 		activeCount++
-		if entry.acceptedAt.IsZero() || rec.state.LastCheckedAt.IsZero() || rec.state.LastCheckedAt.Before(entry.startedAt) {
+		if entry.acceptedAt.IsZero() || rec.state.LastCheckedAt.IsZero() || rec.state.LastCheckedAt.Before(entry.acceptedAt) {
 			definitelyUncounted++
 		} else {
 			possiblyCounted++

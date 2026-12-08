@@ -156,7 +156,20 @@ func (a *application) configure(raw []byte, reconfigure bool) {
 			a.hasValidConfig = false
 			a.tracker.UpdateConfig(badCfg, a.configErr)
 		} else {
+			// Keep the last valid config and ensure rollback after quiesce resumes
+			// the plugin instead of leaving stopping=true.
+			a.stopping = false
 			a.tracker.SetConfigError(a.configErr)
+			if a.ctx == nil || a.ctx.Err() != nil {
+				a.ctx, a.cancel = context.WithCancel(context.Background())
+				a.reconcilerActive = false
+			}
+			if a.cfg.Enabled && !a.reconcilerActive {
+				a.reconcilerActive = true
+				ctx := a.ctx
+				a.wg.Add(1)
+				go a.runReconciler(ctx)
+			}
 		}
 		return
 	}
@@ -1953,10 +1966,14 @@ func (a *application) refreshAllAccounts(baseCtx context.Context) (int, []string
 		snap, err := client.GetAccount(ctx, apiKey)
 		cancel()
 		// Re-verify the auth file on disk still holds the same key before committing
-		// quota/error state so a file deleted or rotated during GetAccount is skipped.
+		// quota/error state so a file deleted or rotated during GetAccount is skipped
+		// (and deleted files are removed from known so Prune drops them in this pass).
 		if strings.TrimSpace(t.entry.Path) != "" {
 			afterRaw, readErr := a.readAuthJSON(t.entry)
 			if readErr != nil {
+				if os.IsNotExist(readErr) {
+					delete(known, t.authID)
+				}
 				continue
 			}
 			afterKey, _, keyErr := juice.ExtractAPIKey(afterRaw)

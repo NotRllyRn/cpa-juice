@@ -1104,11 +1104,10 @@ func TestRound13FreshRefreshRelativeAuthDirSymlinkReadAndNoMutateOn409(t *testin
 		Enabled: true, ActiveJobs: 1, Limits: juice.AccountLimits{MaxActiveJobs: &maxJobs},
 		Credits: juice.AccountCredits{AvailableUSD: 0.6, BalanceUSD: 1.2, HeldUSD: 0.6, InFlightDesigns: 1, EstimatedPerDesignUSD: 0.6, DesignsLeft: 1},
 	}, fMid, now.Add(2*time.Second))
-	// Create response arrives late at t+3s.
+	// Create response arrives late at t+3s; while in-flight we conservatively
+	// keep the slot reserved (since get_account doesn't return job IDs), and on
+	// release we must NOT double-debit DesignsLeft.
 	tr.MarkReservationAccepted("slow.json", "r-slow", f2, now.Add(3*time.Second))
-	if st, _ := tr.Get("slow.json", now.Add(3*time.Second)); st.DesignsLeft != 1 {
-		t.Fatalf("slow create double-counted job while in-flight: DesignsLeft=%d", st.DesignsLeft)
-	}
 	tr.ReleaseReservation("slow.json", "r-slow", f2, now.Add(4*time.Second))
 	if st, _ := tr.Get("slow.json", now.Add(4*time.Second)); st.DesignsLeft != 1 {
 		t.Fatalf("slow create double-debited job on release: DesignsLeft=%d", st.DesignsLeft)
@@ -1343,5 +1342,77 @@ func TestRound16SlotMathCompletedNoDoubleDebitDupKeyAndReconcilePrune(t *testing
 	tr.Prune(map[string]struct{}{"newB.json": {}, "two.json": {}, "done.json": {}}, inv, seq, now.Add(time.Second))
 	if _, exists := tr.Get("oldA.json", now.Add(2*time.Second)); exists {
 		t.Fatal("discovering newB in reconciliation prevented Prune from removing deleted oldA")
+	}
+}
+
+func TestRound17PlaygroundSlotMidPostDebitDupNullLegacyProxyAndRollbackResume(t *testing.T) {
+	// 1. External Playground job (ActiveJobs=1) must NOT hide a local job accepted AFTER the snapshot.
+	tr := juice.NewTracker(juice.DefaultConfig())
+	now := time.Now()
+	max2 := 2
+	_, f, _ := tr.BeginObservation("pg.json", "fp-pg", now)
+	tr.RecordAccount("pg.json", "pg", "ms_live_pg...", "fp-pg", juice.AccountSnapshot{
+		Enabled: true, ActiveJobs: 0, Limits: juice.AccountLimits{MaxActiveJobs: &max2},
+		Credits: juice.AccountCredits{AvailableUSD: 3.0, BalanceUSD: 3.0, EstimatedPerDesignUSD: 0.6, DesignsLeft: 5},
+	}, f, now)
+	if !tr.TryReserve("pg.json", "rLocal", f, now.Add(time.Second)) {
+		t.Fatal("rLocal reserve failed")
+	}
+	// Snapshot at t+2s sees external Playground job (ActiveJobs=1) before rLocal is accepted at t+3s.
+	_, fQ, _ := tr.BeginObservation("pg.json", "fp-pg", now.Add(2*time.Second))
+	tr.RecordAccount("pg.json", "pg", "ms_live_pg...", "fp-pg", juice.AccountSnapshot{
+		Enabled: true, ActiveJobs: 1, Limits: juice.AccountLimits{MaxActiveJobs: &max2},
+		Credits: juice.AccountCredits{AvailableUSD: 2.4, BalanceUSD: 3.0, HeldUSD: 0.6, InFlightDesigns: 1, EstimatedPerDesignUSD: 0.6, DesignsLeft: 4},
+	}, fQ, now.Add(2*time.Second))
+	tr.MarkReservationAccepted("pg.json", "rLocal", f, now.Add(3*time.Second))
+	if tr.TryReserve("pg.json", "rThird", f, now.Add(4*time.Second)) {
+		t.Fatal("external Playground job hid local reservation and admitted 3rd job")
+	}
+
+	// 2. Mid-POST refresh (before acceptance, ActiveJobs=0) MUST still debit on release so spent credit is not reopened.
+	_, f1, _ := tr.BeginObservation("one.json", "fp-1", now)
+	tr.RecordAccount("one.json", "one", "ms_live_1...", "fp-1", juice.AccountSnapshot{
+		Enabled: true, ActiveJobs: 0, Limits: juice.AccountLimits{MaxActiveJobs: &max2},
+		Credits: juice.AccountCredits{AvailableUSD: 0.6, BalanceUSD: 0.6, EstimatedPerDesignUSD: 0.6, DesignsLeft: 1},
+	}, f1, now)
+	if !tr.TryReserve("one.json", "r1", f1, now.Add(time.Second)) {
+		t.Fatal("r1 reserve failed")
+	}
+	_, fMid, _ := tr.BeginObservation("one.json", "fp-1", now.Add(2*time.Second))
+	tr.RecordAccount("one.json", "one", "ms_live_1...", "fp-1", juice.AccountSnapshot{
+		Enabled: true, ActiveJobs: 0, Limits: juice.AccountLimits{MaxActiveJobs: &max2},
+		Credits: juice.AccountCredits{AvailableUSD: 0.6, BalanceUSD: 0.6, EstimatedPerDesignUSD: 0.6, DesignsLeft: 1},
+	}, fMid, now.Add(2*time.Second))
+	tr.MarkReservationAccepted("one.json", "r1", f1, now.Add(3*time.Second))
+	tr.ReleaseReservation("one.json", "r1", f1, now.Add(4*time.Second))
+	if st, _ := tr.Get("one.json", now.Add(4*time.Second)); st.DesignsLeft != 0 {
+		t.Fatalf("mid-POST refresh reopened spent credit on release: DesignsLeft=%d", st.DesignsLeft)
+	}
+
+	// 3. Exact duplicate api_key with null second value must be rejected, and legacy proxy-url must be honored.
+	if _, matched, err := juice.ParseStoredAuth([]byte(`{"type":"juice","api_key":"ms_live_real_key_1234567","api_key":null}`)); !matched || err == nil {
+		t.Fatalf("expected duplicate api_key+null to be rejected, got matched=%v err=%v", matched, err)
+	}
+	parsed, matched, err := juice.ParseStoredAuth([]byte(`{"type":"juice","api_key":"ms_live_real_key_1234567","proxy-url":"direct"}`))
+	if !matched || err != nil || parsed.ProxyURL != "direct" {
+		t.Fatalf("expected legacy proxy-url=direct to be honored, got matched=%v err=%v proxy=%q", matched, err, parsed.ProxyURL)
+	}
+
+	// 4. Quiesce followed by reconfigure rollback with invalid YAML must clear stopping and keep plugin operational.
+	a := newApplication(func(method string, payload any, dst any) error { return nil })
+	defer a.stop()
+	_ = callApp(t, a, pluginabi.MethodPluginRegister, map[string]any{
+		"schema_version": pluginabi.SchemaVersion,
+		"config_yaml":    []byte("enabled: true\n"),
+	})
+	_ = callApp(t, a, pluginabi.MethodPluginQuiesce, struct{}{})
+	_ = callApp(t, a, pluginabi.MethodPluginReconfigure, map[string]any{
+		"schema_version": pluginabi.SchemaVersion,
+		"config_yaml":    []byte("bogus_invalid: 1\n"),
+	})
+	if ctx, ok := a.beginWork(); !ok || ctx == nil {
+		t.Fatal("rollback reconfigure with invalid YAML left plugin stopped")
+	} else {
+		a.endWork()
 	}
 }
