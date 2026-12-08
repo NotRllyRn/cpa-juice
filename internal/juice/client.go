@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
+	"crypto/tls"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -92,8 +93,20 @@ func getDirectTransport() *http.Transport {
 	defer transportPoolMu.Unlock()
 	if directTransport == nil {
 		directTransport = proxyutil.NewDirectTransport()
+		disableHTTP2(directTransport)
 	}
 	return directTransport
+}
+
+// disableHTTP2 keeps pooled transports on HTTP/1.1 keep-alive so POST bodies
+// are never buffered ahead of HTTP/2 flow-control send credit or retried by
+// Go's HTTP/2 transport below our pre-attempt eligibility guard.
+func disableHTTP2(tr *http.Transport) {
+	if tr == nil {
+		return
+	}
+	tr.ForceAttemptHTTP2 = false
+	tr.TLSNextProto = make(map[string]func(authority string, c *tls.Conn) http.RoundTripper)
 }
 
 func getProxyTransport(proxyURL string) (*http.Transport, error) {
@@ -107,6 +120,7 @@ func getProxyTransport(proxyURL string) (*http.Transport, error) {
 	if err != nil {
 		return nil, fmt.Errorf("build proxy transport: %w", err)
 	}
+	disableHTTP2(built)
 	transportPoolMu.Lock()
 	defer transportPoolMu.Unlock()
 	if existing, ok := proxyTransportCache[proxyURL]; ok {
@@ -619,7 +633,6 @@ func (c *Client) CreateGenerationWithCheck(ctx context.Context, apiKey string, r
 		var guardErr atomic.Pointer[error]
 		var wroteBody atomic.Bool
 		var bodyGuard func() error
-		var stopWatch func()
 		if canAttempt != nil {
 			if checkErr := canAttempt(); checkErr != nil {
 				if ambiguous {
@@ -628,9 +641,6 @@ func (c *Client) CreateGenerationWithCheck(ctx context.Context, apiKey string, r
 				return Generation{}, checkErr
 			}
 			attemptCtx, cancelAttempt = context.WithCancel(ctx)
-			wroteDone := make(chan struct{})
-			var closeWroteOnce sync.Once
-			markWroteDone := func() { closeWroteOnce.Do(func() { close(wroteDone) }) }
 			bodyGuard = func() error {
 				if g := guardErr.Load(); g != nil {
 					return *g
@@ -650,43 +660,13 @@ func (c *Client) CreateGenerationWithCheck(ctx context.Context, apiKey string, r
 						cancelAttempt()
 					}
 				},
-				WroteRequest: func(httptrace.WroteRequestInfo) {
-					markWroteDone()
-				},
 			}
 			attemptCtx = httptrace.WithClientTrace(attemptCtx, trace)
-			// Poll eligibility while a POST is queued/blocked (e.g. HTTP/2 send
-			// credit or slow dial) until WroteRequest finishes or attempt ends.
-			watchDone := make(chan struct{})
-			go func() {
-				defer close(watchDone)
-				ticker := time.NewTicker(50 * time.Millisecond)
-				defer ticker.Stop()
-				for {
-					select {
-					case <-wroteDone:
-						return
-					case <-attemptCtx.Done():
-						return
-					case <-ticker.C:
-						if err := canAttempt(); err != nil {
-							guardErr.CompareAndSwap(nil, &err)
-							cancelAttempt()
-							return
-						}
-					}
-				}
-			}()
-			stopWatch = func() {
-				markWroteDone()
-				cancelAttempt()
-				<-watchDone
-			}
 		}
 
 		raw, reqID, err := c.doRawBytesGuarded(attemptCtx, http.MethodPost, "/v1/generations", apiKey, idempotencyKey, encoded, bodyGuard)
-		if stopWatch != nil {
-			stopWatch()
+		if cancelAttempt != nil {
+			cancelAttempt()
 		}
 		if gErr := guardErr.Load(); gErr != nil && err != nil {
 			if ambiguous || wroteBody.Load() {

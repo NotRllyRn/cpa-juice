@@ -159,10 +159,11 @@ func (a *application) configure(raw []byte, reconfigure bool) {
 	defer a.mu.Unlock()
 
 	if reconfigure {
-		// Invalidate cached auth-dir across every hot reload (even invalid ones
-		// that retain the last valid plugin config) until model.static delivers
-		// the fresh HostConfigSummary.
+		// Invalidate cached auth-dir and host proxy across every hot reload
+		// (even invalid ones that retain the last valid plugin config) until
+		// model.static delivers the fresh HostConfigSummary.
 		a.cachedAuthDir = ""
+		a.cachedHostProxy = ""
 		a.awaitingHostSummary = true
 	}
 
@@ -844,12 +845,16 @@ func (a *application) handleAuthRefresh(raw []byte) []byte {
 	} else {
 		var accepted bool
 		st, accepted = a.tracker.RecordAccount(req.AuthID, "", prefix, fp, snap, fence, a.now())
-		if !accepted && !a.tracker.IsCurrentKey(req.AuthID, fp, fence.Epoch) {
-			return errorEnvelope(&pluginabi.Error{
-				Code:       pluginabi.ErrorCodeRequestScoped,
-				Message:    "auth refresh superseded by newer or deleted credential",
-				HTTPStatus: http.StatusConflict,
-			})
+		if !accepted {
+			curSt, ok := a.tracker.GetForKey(req.AuthID, fp, fence.Epoch, a.now())
+			if !ok {
+				return errorEnvelope(&pluginabi.Error{
+					Code:       pluginabi.ErrorCodeRequestScoped,
+					Message:    "auth refresh superseded by newer or deleted credential",
+					HTTPStatus: http.StatusConflict,
+				})
+			}
+			st = curSt
 		}
 	}
 	// Clone req.Metadata first so CPA runtime fields (e.g. request_retry, prefix,
@@ -912,11 +917,16 @@ func (a *application) handleModelsForAuth(raw []byte) []byte {
 		prefix := juice.SanitizeKeyPrefix(apiKey)
 		cfg, fence, matched, exists := a.tracker.PeekObservationWithExists(req.AuthID, fp, a.now())
 		status := a.inspectCommittedKey(req.AuthID, fp)
-		if a.host != nil && status != committedAuthActive && !(status == committedAuthNotFound && exists && a.tracker.IsPendingRegistration(req.AuthID, a.now())) {
-			return okEnvelope(pluginapi.ModelResponse{
-				Provider: juice.ProviderID,
-				Models:   staticJuiceModels(),
-			})
+		wasPending := false
+		if a.host != nil && status != committedAuthActive {
+			if status == committedAuthNotFound && exists && a.tracker.IsPendingRegistration(req.AuthID, a.now()) {
+				wasPending = true
+			} else {
+				return okEnvelope(pluginapi.ModelResponse{
+					Provider: juice.ProviderID,
+					Models:   staticJuiceModels(),
+				})
+			}
 		}
 		canTrack := true
 		needsAdopt := !matched || !exists
@@ -925,12 +935,22 @@ func (a *application) handleModelsForAuth(raw []byte) []byte {
 			defer cancel()
 			if canTrack && (needsAdopt || a.tracker.ShouldRefresh(req.AuthID, a.now())) {
 				snap, accErr := client.GetAccount(ctx, apiKey)
-				postStatus := a.inspectCommittedKey(req.AuthID, fp)
-				if a.host != nil && postStatus != committedAuthActive && !(postStatus == committedAuthNotFound && a.tracker.IsPendingRegistration(req.AuthID, a.now())) {
+				postStatus, postProxy := a.inspectCommittedKeyWithProxy(req.AuthID, fp)
+				if a.host != nil && postStatus != committedAuthActive && !(wasPending && postStatus == committedAuthNotFound && a.tracker.IsPendingRegistration(req.AuthID, a.now())) {
 					return okEnvelope(pluginapi.ModelResponse{
 						Provider: juice.ProviderID,
 						Models:   staticJuiceModels(),
 					})
+				}
+				if a.host != nil && postStatus == committedAuthActive && strings.TrimSpace(postProxy) != strings.TrimSpace(proxyURL) {
+					updatedClient, cErr := a.newClient(cfg, postProxy, req.Host.ProxyURL, true)
+					if cErr != nil {
+						return okEnvelope(pluginapi.ModelResponse{
+							Provider: juice.ProviderID,
+							Models:   staticJuiceModels(),
+						})
+					}
+					client = updatedClient
 				}
 				stillTrack := true
 				if stillTrack {
@@ -1818,12 +1838,16 @@ func (a *application) handleQuotaFetch(raw []byte) []byte {
 		return okEnvelope(buildQuotaResponse(juice.BuildAccountState(req.AuthID, "", prefix, &snap, cfg, a.now())))
 	}
 	st, accepted := a.tracker.RecordAccount(req.AuthID, "", prefix, fp, snap, fence, a.now())
-	if !accepted && !a.tracker.IsCurrentKey(req.AuthID, fp, fence.Epoch) {
-		return errorEnvelope(&pluginabi.Error{
-			Code:       pluginabi.ErrorCodeRequestScoped,
-			Message:    "quota fetch superseded by configuration or credential change; retry",
-			HTTPStatus: http.StatusConflict,
-		})
+	if !accepted {
+		curSt, ok := a.tracker.GetForKey(req.AuthID, fp, fence.Epoch, a.now())
+		if !ok {
+			return errorEnvelope(&pluginabi.Error{
+				Code:       pluginabi.ErrorCodeRequestScoped,
+				Message:    "quota fetch superseded by configuration or credential change; retry",
+				HTTPStatus: http.StatusConflict,
+			})
+		}
+		st = curSt
 	}
 	return okEnvelope(buildQuotaResponse(st))
 }
@@ -2015,6 +2039,11 @@ func (a *application) handleAddAccount(baseCtx context.Context, body []byte) []b
 	cfg, origEpoch, reason, operational := a.operationalWithEpoch()
 	if !operational {
 		return mgmtJSON(http.StatusServiceUnavailable, map[string]string{"error": reason})
+	}
+	if a.isAwaitingHostSummary() {
+		return mgmtJSON(http.StatusServiceUnavailable, map[string]string{
+			"error": "CPA host configuration refresh in progress after reload; retry",
+		})
 	}
 
 	var input struct {
@@ -2308,6 +2337,9 @@ func (a *application) handleAddAccount(baseCtx context.Context, body []byte) []b
 }
 
 func (a *application) refreshAllAccounts(baseCtx context.Context) (int, []string) {
+	if a.isAwaitingHostSummary() {
+		return 0, []string{"CPA host configuration refresh in progress; retry"}
+	}
 	listStartedAt := a.now()
 	invVersion, listSeq, savesActive := a.tracker.BeginInventorySnapshot()
 	var listResp struct {
