@@ -726,72 +726,118 @@ func (a *application) handleQuotaReset(raw []byte) []byte {
 }
 
 func buildQuotaResponse(st juice.AccountState) pluginapi.QuotaFetchResponse {
-	tier := "Pay-as-you-go"
+	tier := "Pay-As-You-Go"
 	if st.BillingExempt {
 		tier = "Billing Exempt"
 	} else if !st.Enabled {
 		tier = "Disabled"
-	} else if st.State == juice.StateExhausted {
-		tier = "Exhausted"
+	}
+
+	estCost := st.EstimatedPerDesignUSD
+	if estCost <= 0 {
+		estCost = 0.60
+	}
+
+	summary := []pluginapi.QuotaMetric{
+		{Key: "available_usd", Label: "Available", Value: st.AvailableUSD, Format: "currency", Currency: "USD"},
+	}
+	if st.HeldUSD > 0 {
+		summary = append(summary, pluginapi.QuotaMetric{
+			Key: "held_usd", Label: "Held", Value: st.HeldUSD, Format: "currency", Currency: "USD",
+		})
+	}
+	if !st.BillingExempt {
+		summary = append(summary, pluginapi.QuotaMetric{
+			Key: "designs_left", Label: "Designs Left", Value: float64(st.DesignsLeft), Format: "number",
+		})
+	}
+	if st.MaxActiveJobs <= 0 && st.ActiveJobs > 0 {
+		summary = append(summary, pluginapi.QuotaMetric{
+			Key: "active_jobs", Label: "Active Jobs", Value: float64(st.ActiveJobs), Format: "number",
+		})
 	}
 
 	creditFraction := 0.0
-	if st.BillingExempt {
+	var creditDesc string
+	switch {
+	case !st.Enabled:
+		creditFraction = 0.0
+		creditDesc = "Platform access disabled"
+	case st.BillingExempt:
 		creditFraction = 1.0
-	} else if st.BalanceUSD > 0 {
-		creditFraction = st.AvailableUSD / st.BalanceUSD
-		if creditFraction < 0 {
-			creditFraction = 0
-		} else if creditFraction > 1.0 {
+		creditDesc = "Billing exempt (unlimited)"
+	case st.DesignsLeft <= 0:
+		creditFraction = 0.0
+		if st.HeldUSD > 0 {
+			creditDesc = fmt.Sprintf("$%.2f free · $%.2f held", st.AvailableUSD, st.HeldUSD)
+		} else if st.AvailableUSD > 0 {
+			creditDesc = fmt.Sprintf("$%.2f (<$%.2f/design)", st.AvailableUSD, estCost)
+		} else {
+			creditDesc = "$0.00 · 0 designs left"
+		}
+	default:
+		if st.BalanceUSD > 0 {
+			creditFraction = st.AvailableUSD / st.BalanceUSD
+			if creditFraction < 0 {
+				creditFraction = 0
+			} else if creditFraction > 1.0 {
+				creditFraction = 1.0
+			}
+		} else {
 			creditFraction = 1.0
+		}
+		if st.HeldUSD > 0 {
+			creditDesc = fmt.Sprintf("$%.2f free · $%.2f held", st.AvailableUSD, st.HeldUSD)
+		} else {
+			designWord := "designs"
+			if st.DesignsLeft == 1 {
+				designWord = "design"
+			}
+			creditDesc = fmt.Sprintf("$%.2f · %d %s (~$%.2f/ea)", st.AvailableUSD, st.DesignsLeft, designWord, estCost)
 		}
 	}
 
-	concurrencyFraction := 1.0
-	concurrencyDesc := fmt.Sprintf("%d active jobs", st.ActiveJobs)
-	if st.MaxActiveJobs > 0 {
-		remaining := st.MaxActiveJobs - st.ActiveJobs
-		if remaining < 0 {
-			remaining = 0
+	groups := []pluginapi.QuotaGroup{
+		{
+			DisplayName: "Credits",
+			Buckets: []pluginapi.QuotaBucket{
+				{
+					Window:            "Spendable",
+					RemainingFraction: creditFraction,
+					Description:       creditDesc,
+				},
+			},
+		},
+	}
+
+	if st.Enabled && st.MaxActiveJobs > 0 {
+		free := st.MaxActiveJobs - st.ActiveJobs
+		if free < 0 {
+			free = 0
 		}
-		concurrencyFraction = float64(remaining) / float64(st.MaxActiveJobs)
-		concurrencyDesc = fmt.Sprintf("%d / %d active jobs", st.ActiveJobs, st.MaxActiveJobs)
+		if free > st.MaxActiveJobs {
+			free = st.MaxActiveJobs
+		}
+		groups = append(groups, pluginapi.QuotaGroup{
+			DisplayName: "Concurrency",
+			Buckets: []pluginapi.QuotaBucket{
+				{
+					Window:            "Slots",
+					RemainingFraction: float64(free) / float64(st.MaxActiveJobs),
+					Description:       fmt.Sprintf("%d / %d slots free", free, st.MaxActiveJobs),
+				},
+			},
+		})
 	}
 
 	return pluginapi.QuotaFetchResponse{
 		Subscription: &pluginapi.QuotaSubscription{
-			Plan:     "Juice Platform",
+			Plan:     "Juice",
 			TierName: tier,
 			TierID:   string(st.State),
 		},
-		Summary: []pluginapi.QuotaMetric{
-			{Key: "available_usd", Label: "Available", Value: st.AvailableUSD, Format: "currency", Currency: "USD"},
-			{Key: "balance_usd", Label: "Balance", Value: st.BalanceUSD, Format: "currency", Currency: "USD"},
-			{Key: "designs_left", Label: "Designs Left", Value: float64(st.DesignsLeft), Unit: "designs", Format: "number"},
-			{Key: "active_jobs", Label: "Active Jobs", Value: float64(st.ActiveJobs), Unit: "jobs", Format: "number"},
-		},
-		Groups: []pluginapi.QuotaGroup{
-			{
-				DisplayName: "Credits",
-				Buckets: []pluginapi.QuotaBucket{
-					{
-						Window:            "Balance",
-						RemainingFraction: creditFraction,
-						Description:       fmt.Sprintf("$%.2f available ($%.2f balance, $%.2f held) — %d designs left", st.AvailableUSD, st.BalanceUSD, st.HeldUSD, st.DesignsLeft),
-					},
-				},
-			},
-			{
-				DisplayName: "Concurrency",
-				Buckets: []pluginapi.QuotaBucket{
-					{
-						Window:            "Active Jobs",
-						RemainingFraction: concurrencyFraction,
-						Description:       concurrencyDesc,
-					},
-				},
-			},
-		},
+		Summary: summary,
+		Groups:  groups,
 	}
 }
 

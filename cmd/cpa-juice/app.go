@@ -35,7 +35,9 @@ type hostFunc func(method string, payload any, dst any) error
 
 type application struct {
 	mu                  sync.RWMutex
-	addMu               sync.Mutex // serializes POST /v0/management/cpa-juice/accounts
+	addMu               sync.Mutex // serializes POST /v0/management/cpa-juice/accounts & OAuth login commits
+	loginMu             sync.Mutex
+	loginSessions       map[string]*loginSession
 	cfg                 juice.Config
 	configErr           string
 	hasValidConfig      bool
@@ -254,6 +256,7 @@ func (a *application) stop() {
 		cancel()
 	}
 	a.wg.Wait()
+	a.clearLoginSessions()
 	juice.CloseIdleTransports()
 }
 
@@ -403,17 +406,9 @@ func (a *application) handle(method string, raw []byte) []byte {
 	case pluginabi.MethodAuthParse:
 		return a.handleAuthParse(raw)
 	case pluginabi.MethodAuthLoginStart:
-		return errorEnvelope(&pluginabi.Error{
-			Code:       pluginabi.ErrorCodeRequestScoped,
-			Message:    "Juice uses API keys (ms_live_...). Add an auth JSON file with {\"type\":\"juice\",\"api_key\":\"ms_live_...\"} or POST /v0/management/cpa-juice/accounts.",
-			HTTPStatus: http.StatusNotImplemented,
-		})
+		return a.handleAuthLoginStart(raw)
 	case pluginabi.MethodAuthLoginPoll:
-		return errorEnvelope(&pluginabi.Error{
-			Code:       pluginabi.ErrorCodeRequestScoped,
-			Message:    "Juice does not use interactive OAuth login for REST pooling; use API keys.",
-			HTTPStatus: http.StatusNotImplemented,
-		})
+		return a.handleAuthLoginPoll(raw)
 	case pluginabi.MethodAuthRefresh:
 		return a.handleAuthRefresh(raw)
 

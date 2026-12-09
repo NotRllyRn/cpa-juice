@@ -326,7 +326,7 @@ func TestEndToEndRegressions(t *testing.T) {
 }
 
 func TestRound5QuotaFractionAndEmitStreamCancelJoin(t *testing.T) {
-	// Quota creditFraction must reflect AvailableUSD/BalanceUSD even when DesignsLeft == 0 ($0.50/$0.50).
+	// Quota creditFraction must be 0.0 when DesignsLeft == 0 (even with unspendable dust like $0.50).
 	resp := buildQuotaResponse(juice.AccountState{
 		Enabled:      true,
 		State:        juice.StateExhausted,
@@ -334,8 +334,8 @@ func TestRound5QuotaFractionAndEmitStreamCancelJoin(t *testing.T) {
 		AvailableUSD: 0.50,
 		DesignsLeft:  0,
 	})
-	if len(resp.Groups) == 0 || len(resp.Groups[0].Buckets) == 0 || resp.Groups[0].Buckets[0].RemainingFraction != 1.0 {
-		t.Fatalf("expected RemainingFraction=1.0 for $0.50/$0.50 with 0 designs left, got %+v", resp.Groups)
+	if len(resp.Groups) == 0 || len(resp.Groups[0].Buckets) == 0 || resp.Groups[0].Buckets[0].RemainingFraction != 0.0 {
+		t.Fatalf("expected RemainingFraction=0.0 for $0.50/$0.50 with 0 designs left, got %+v", resp.Groups)
 	}
 
 	// emitStreamBounded must close the stream and join the emit goroutine on ctx cancellation.

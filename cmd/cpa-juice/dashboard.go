@@ -11,6 +11,31 @@ const keyEl = document.getElementById('key');
 const msgEl = document.getElementById('msg');
 const cardsEl = document.getElementById('cards');
 const rowsEl = document.getElementById('rows');
+const poolView = document.getElementById('pool-view');
+const connectView = document.getElementById('connect-view');
+const connectKeyEl = document.getElementById('connect-key');
+const connectLabelEl = document.getElementById('connect-label');
+const connectMsgEl = document.getElementById('connect-msg');
+const connectBtn = document.getElementById('connect-submit');
+const addKeyEl = document.getElementById('add-key');
+const addLabelEl = document.getElementById('add-label');
+const addProxyEl = document.getElementById('add-proxy');
+const addBtn = document.getElementById('add-submit');
+const keyPattern = /^ms_live_[A-Za-z0-9_-]{8,240}$/;
+const statePattern = /^[0-9a-f]{64}$/;
+
+let loginState = '';
+(function initMode() {
+  const hash = window.location.hash || '';
+  const m = hash.match(/^#login=([0-9a-f]{64})$/);
+  if (m) {
+    loginState = m[1];
+    try { history.replaceState(null, '', window.location.pathname); } catch (_) {}
+    poolView.style.display = 'none';
+    connectView.style.display = 'block';
+  }
+})();
+
 function authHeaders() {
   const k = keyEl.value.trim();
   return k ? { 'Authorization': 'Bearer ' + k } : {};
@@ -73,6 +98,75 @@ async function fetchStatus(method, url) {
 }
 document.getElementById('load').onclick = () => fetchStatus('GET', '/v0/management/cpa-juice/status');
 document.getElementById('refresh').onclick = () => fetchStatus('POST', '/v0/management/cpa-juice/refresh');
+
+addBtn.onclick = async () => {
+  const apiKey = addKeyEl.value.trim();
+  const label = addLabelEl.value.trim();
+  const proxyURL = addProxyEl.value.trim();
+  if (!keyPattern.test(apiKey)) {
+    msgEl.textContent = 'API key must match TryJuice format (ms_live_...)';
+    return;
+  }
+  msgEl.textContent = 'Verifying and adding Juice API key...';
+  addBtn.disabled = true;
+  try {
+    const body = { api_key: apiKey };
+    if (label) body.label = label;
+    if (proxyURL) body.proxy_url = proxyURL;
+    const res = await fetch('/v0/management/cpa-juice/accounts', {
+      method: 'POST',
+      headers: Object.assign({ 'Content-Type': 'application/json' }, authHeaders()),
+      body: JSON.stringify(body)
+    });
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.error || ('HTTP ' + res.status));
+    addKeyEl.value = '';
+    addLabelEl.value = '';
+    addProxyEl.value = '';
+    msgEl.textContent = data.already_exists ? ('Key already exists in ' + data.file) : ('Added ' + data.file);
+    await fetchStatus('GET', '/v0/management/cpa-juice/status');
+  } catch (e) {
+    msgEl.textContent = e.message;
+  } finally {
+    addBtn.disabled = false;
+  }
+};
+
+connectBtn.onclick = async () => {
+  const apiKey = connectKeyEl.value.trim();
+  const label = connectLabelEl.value.trim();
+  if (!statePattern.test(loginState)) {
+    connectMsgEl.textContent = 'Invalid or missing login session. Reopen + in CPA.';
+    return;
+  }
+  if (!keyPattern.test(apiKey)) {
+    connectMsgEl.textContent = 'API key must match TryJuice format (ms_live_...)';
+    return;
+  }
+  connectMsgEl.textContent = 'Submitting to CPA...';
+  connectBtn.disabled = true;
+  try {
+    const codeObj = { api_key: apiKey };
+    if (label) codeObj.label = label;
+    const res = await fetch('/v0/management/oauth-callback', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        provider: 'juice',
+        state: loginState,
+        code: JSON.stringify(codeObj)
+      })
+    });
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.error || ('HTTP ' + res.status));
+    connectKeyEl.value = '';
+    connectLabelEl.value = '';
+    connectMsgEl.textContent = 'Submitted to CPA — return to the CPA OAuth modal to confirm verification.';
+  } catch (e) {
+    connectMsgEl.textContent = e.message;
+    connectBtn.disabled = false;
+  }
+};
 `
 
 var (
@@ -97,10 +191,16 @@ func init() {
   :root { color-scheme: dark; font-family: system-ui, -apple-system, sans-serif; }
   body { margin: 0; padding: 24px; background: #0f1115; color: #e6e9ef; }
   h1 { margin: 0 0 12px; font-size: 20px; }
+  h2 { margin: 20px 0 10px; font-size: 15px; color: #c5cdd9; }
   .bar { display: flex; gap: 8px; flex-wrap: wrap; margin-bottom: 16px; }
   input, button { background: #1a1e26; color: #e6e9ef; border: 1px solid #2e3440; border-radius: 6px; padding: 8px 12px; font-size: 14px; }
+  input.wide { min-width: 280px; }
   button { cursor: pointer; background: #e86f2c; border-color: #e86f2c; color: #fff; font-weight: 600; }
+  button:disabled { opacity: 0.6; cursor: default; }
   button.secondary { background: #242a35; border-color: #363e4f; }
+  .panel { max-width: 480px; background: #161920; border: 1px solid #262b36; border-radius: 10px; padding: 20px; }
+  .field { display: flex; flex-direction: column; gap: 6px; margin-bottom: 12px; }
+  .field label { font-size: 12px; color: #9aa4b2; }
   .cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(160px, 1fr)); gap: 12px; margin-bottom: 20px; }
   .card { background: #161920; border: 1px solid #262b36; border-radius: 8px; padding: 14px; }
   .card .k { font-size: 12px; color: #9aa4b2; text-transform: uppercase; letter-spacing: 0.04em; }
@@ -113,26 +213,51 @@ func init() {
   .held, .concurrency_limited { background: #3b2f16; color: #f4c152; }
   .exhausted, .disabled, .unauthorized { background: #3b1c1f; color: #f27474; }
   .unknown { background: #262b36; color: #9aa4b2; }
-  #msg { margin-bottom: 12px; font-size: 13px; color: #f4c152; }
+  #msg, #connect-msg { margin-bottom: 12px; font-size: 13px; color: #f4c152; }
 </style>
 </head>
 <body>
-  <h1>CPA Juice Credit Pool</h1>
-  <div class="bar">
-    <input id="key" type="password" placeholder="CPA Management Key" autocomplete="off">
-    <button id="load">Load Status</button>
-    <button id="refresh" class="secondary">Refresh Live Balances</button>
+  <div id="connect-view" style="display:none">
+    <div class="panel">
+      <h1>Connect Juice API Key</h1>
+      <p style="font-size:13px;color:#9aa4b2;margin:0 0 14px">Enter your TryJuice Platform API key (<code>ms_live_...</code>) to verify and save it to CPA.</p>
+      <div id="connect-msg"></div>
+      <div class="field">
+        <label for="connect-key">TryJuice API Key</label>
+        <input id="connect-key" type="password" placeholder="ms_live_..." autocomplete="off">
+      </div>
+      <div class="field">
+        <label for="connect-label">Label (optional)</label>
+        <input id="connect-label" type="text" placeholder="e.g. main-wallet" autocomplete="off">
+      </div>
+      <button id="connect-submit">Verify &amp; Connect</button>
+    </div>
   </div>
-  <div id="msg"></div>
-  <div class="cards" id="cards"></div>
-  <table>
-    <thead>
-      <tr>
-        <th>Account</th><th>Prefix</th><th>State</th><th>Available</th><th>Balance</th><th>Held</th><th>Designs Left</th><th>Active Jobs</th>
-      </tr>
-    </thead>
-    <tbody id="rows"></tbody>
-  </table>
+  <div id="pool-view">
+    <h1>CPA Juice Credit Pool</h1>
+    <div class="bar">
+      <input id="key" type="password" placeholder="CPA Management Key" autocomplete="off">
+      <button id="load">Load Status</button>
+      <button id="refresh" class="secondary">Refresh Live Balances</button>
+    </div>
+    <div id="msg"></div>
+    <div class="cards" id="cards"></div>
+    <table>
+      <thead>
+        <tr>
+          <th>Account</th><th>Prefix</th><th>State</th><th>Available</th><th>Balance</th><th>Held</th><th>Designs Left</th><th>Active Jobs</th>
+        </tr>
+      </thead>
+      <tbody id="rows"></tbody>
+    </table>
+    <h2>Add Juice Account</h2>
+    <div class="bar">
+      <input id="add-key" class="wide" type="password" placeholder="TryJuice API Key (ms_live_...)" autocomplete="off">
+      <input id="add-label" type="text" placeholder="Label (optional)" autocomplete="off">
+      <input id="add-proxy" type="text" placeholder="Proxy URL (optional)" autocomplete="off">
+      <button id="add-submit">Add Account</button>
+    </div>
+  </div>
 <script>` + dashboardScript + `</script>
 </body>
 </html>
