@@ -38,6 +38,8 @@ type application struct {
 	addMu               sync.Mutex // serializes POST /v0/management/cpa-juice/accounts & OAuth login commits
 	loginMu             sync.Mutex
 	loginSessions       map[string]*loginSession
+	reservedLoginFiles  map[string]time.Time
+	reservedLoginFPs    map[string]time.Time
 	cfg                 juice.Config
 	configErr           string
 	hasValidConfig      bool
@@ -290,8 +292,10 @@ func (a *application) runReconciler(ctx context.Context) {
 		case <-timer.C:
 		}
 		if ctx.Err() != nil || !ok {
+			a.purgeExpiredLoginSessions()
 			continue
 		}
+		a.purgeExpiredLoginSessions()
 		if _, _, stillOK := a.isOperational(); !stillOK {
 			continue
 		}

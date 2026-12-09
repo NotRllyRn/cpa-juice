@@ -398,6 +398,9 @@ func (a *application) handleAddAccount(baseCtx context.Context, hostCallbackID s
 	}
 
 	candidatePath := filepath.Join(authDir, fileName)
+	if fileRes, fpRes := a.isLoginReserved(fileName, fp); fileRes || fpRes {
+		return mgmtJSON(http.StatusConflict, map[string]string{"error": "account save in progress via OAuth login; retry"})
+	}
 	var targetSnap replaceTargetSnapshot
 	if input.Replace {
 		var snapStatus int

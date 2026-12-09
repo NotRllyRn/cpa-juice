@@ -84,20 +84,22 @@ function render(p) {
     rowsEl.append(tr);
   }
 }
-async function fetchStatus(method, url) {
-  msgEl.textContent = 'Loading...';
+async function fetchStatus(method, url, preserveMsg) {
+  if (!preserveMsg) msgEl.textContent = 'Loading...';
   try {
     const res = await fetch(url, { method, headers: authHeaders() });
     const data = await res.json();
     if (!res.ok) throw new Error(data.error || ('HTTP ' + res.status));
     render(data.pool || data);
-    msgEl.textContent = data.errors && data.errors.length ? ('Warnings: ' + data.errors.join('; ')) : '';
+    if (!preserveMsg) {
+      msgEl.textContent = data.errors && data.errors.length ? ('Warnings: ' + data.errors.join('; ')) : '';
+    }
   } catch (e) {
-    msgEl.textContent = e.message;
+    if (!preserveMsg) msgEl.textContent = e.message;
   }
 }
-document.getElementById('load').onclick = () => fetchStatus('GET', '/v0/management/cpa-juice/status');
-document.getElementById('refresh').onclick = () => fetchStatus('POST', '/v0/management/cpa-juice/refresh');
+document.getElementById('load').onclick = () => fetchStatus('GET', '/v0/management/cpa-juice/status', false);
+document.getElementById('refresh').onclick = () => fetchStatus('POST', '/v0/management/cpa-juice/refresh', false);
 
 addBtn.onclick = async () => {
   const apiKey = addKeyEl.value.trim();
@@ -124,7 +126,7 @@ addBtn.onclick = async () => {
     addLabelEl.value = '';
     addProxyEl.value = '';
     msgEl.textContent = data.already_exists ? ('Key already exists in ' + data.file) : ('Added ' + data.file);
-    await fetchStatus('GET', '/v0/management/cpa-juice/status');
+    await fetchStatus('GET', '/v0/management/cpa-juice/status', true);
   } catch (e) {
     msgEl.textContent = e.message;
   } finally {

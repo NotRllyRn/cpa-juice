@@ -6,7 +6,9 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -19,9 +21,11 @@ import (
 )
 
 const (
-	loginSessionTTL  = 10 * time.Minute
-	maxLoginSessions = 64
-	maxCallbackBytes = 16 << 10
+	loginSessionTTL     = 10 * time.Minute
+	loginReserveTTL     = 30 * time.Second
+	maxLoginSessions    = 64
+	maxCallbackBytes    = 16 << 10
+	loginConnectRelPath = "/v0/resource/plugins/cpa-juice/status"
 )
 
 var loginStatePattern = regexp.MustCompile(`^[0-9a-f]{64}$`)
@@ -29,6 +33,7 @@ var loginStatePattern = regexp.MustCompile(`^[0-9a-f]{64}$`)
 type loginSession struct {
 	state      string
 	authDir    string
+	authDirs   []string
 	createdAt  time.Time
 	expiresAt  time.Time
 	processing bool
@@ -40,26 +45,104 @@ func (a *application) oauthCallbackFilePath(authDir, state string) string {
 	return filepath.Join(authDir, fmt.Sprintf(".oauth-%s-%s.oauth", juice.ProviderID, state))
 }
 
+func (a *application) removeSessionCallbackFiles(sess *loginSession) {
+	if sess == nil {
+		return
+	}
+	seen := make(map[string]struct{}, len(sess.authDirs)+1)
+	if sess.authDir != "" {
+		seen[sess.authDir] = struct{}{}
+		_ = os.Remove(a.oauthCallbackFilePath(sess.authDir, sess.state))
+	}
+	for _, dir := range sess.authDirs {
+		if dir == "" {
+			continue
+		}
+		if _, ok := seen[dir]; ok {
+			continue
+		}
+		seen[dir] = struct{}{}
+		_ = os.Remove(a.oauthCallbackFilePath(dir, sess.state))
+	}
+}
+
 func (a *application) purgeExpiredLoginSessionsLocked(now time.Time) {
 	for state, sess := range a.loginSessions {
 		if now.After(sess.expiresAt) {
-			if sess.authDir != "" {
-				_ = os.Remove(a.oauthCallbackFilePath(sess.authDir, state))
-			}
+			a.removeSessionCallbackFiles(sess)
 			delete(a.loginSessions, state)
 		}
 	}
+	for name, exp := range a.reservedLoginFiles {
+		if now.After(exp) {
+			delete(a.reservedLoginFiles, name)
+		}
+	}
+	for fp, exp := range a.reservedLoginFPs {
+		if now.After(exp) {
+			delete(a.reservedLoginFPs, fp)
+		}
+	}
+}
+
+func (a *application) purgeExpiredLoginSessions() {
+	a.loginMu.Lock()
+	a.purgeExpiredLoginSessionsLocked(a.now())
+	a.loginMu.Unlock()
 }
 
 func (a *application) clearLoginSessions() {
 	a.loginMu.Lock()
 	defer a.loginMu.Unlock()
 	for state, sess := range a.loginSessions {
-		if sess.authDir != "" {
-			_ = os.Remove(a.oauthCallbackFilePath(sess.authDir, state))
-		}
+		a.removeSessionCallbackFiles(sess)
 		delete(a.loginSessions, state)
 	}
+	clear(a.reservedLoginFiles)
+	clear(a.reservedLoginFPs)
+}
+
+func (a *application) isLoginReserved(fileName, fp string) (bool, bool) {
+	now := a.now()
+	a.loginMu.Lock()
+	defer a.loginMu.Unlock()
+	a.purgeExpiredLoginSessionsLocked(now)
+	_, fileRes := a.reservedLoginFiles[strings.ToLower(fileName)]
+	_, fpRes := a.reservedLoginFPs[fp]
+	return fileRes, fpRes
+}
+
+func (a *application) reserveLoginCommit(fileName, fp string, until time.Time) {
+	a.loginMu.Lock()
+	defer a.loginMu.Unlock()
+	if a.reservedLoginFiles == nil {
+		a.reservedLoginFiles = make(map[string]time.Time)
+	}
+	if a.reservedLoginFPs == nil {
+		a.reservedLoginFPs = make(map[string]time.Time)
+	}
+	a.reservedLoginFiles[strings.ToLower(fileName)] = until
+	a.reservedLoginFPs[fp] = until
+}
+
+func buildLoginConnectURL(baseURL, state string) string {
+	pathWithFrag := loginConnectRelPath + "#login=" + state
+	raw := strings.TrimSpace(baseURL)
+	if raw == "" {
+		return pathWithFrag
+	}
+	u, err := url.Parse(raw)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+		return pathWithFrag
+	}
+	host := strings.ToLower(u.Hostname())
+	if host == "localhost" {
+		return pathWithFrag
+	}
+	if ip := net.ParseIP(host); ip != nil && (ip.IsLoopback() || ip.IsUnspecified()) {
+		return pathWithFrag
+	}
+	return u.Scheme + "://" + u.Host + pathWithFrag
 }
 
 func (a *application) handleAuthLoginStart(raw []byte) []byte {
@@ -131,14 +214,13 @@ func (a *application) handleAuthLoginStart(raw []byte) []byte {
 		if oldestState == "" {
 			break
 		}
-		if old := a.loginSessions[oldestState]; old != nil && old.authDir != "" {
-			_ = os.Remove(a.oauthCallbackFilePath(old.authDir, oldestState))
-		}
+		a.removeSessionCallbackFiles(a.loginSessions[oldestState])
 		delete(a.loginSessions, oldestState)
 	}
 	a.loginSessions[state] = &loginSession{
 		state:     state,
 		authDir:   authDir,
+		authDirs:  []string{authDir},
 		createdAt: now,
 		expiresAt: expiresAt,
 	}
@@ -146,7 +228,7 @@ func (a *application) handleAuthLoginStart(raw []byte) []byte {
 
 	return okEnvelope(pluginapi.AuthLoginStartResponse{
 		Provider:  juice.ProviderID,
-		URL:       "/v0/resource/plugins/cpa-juice/status#login=" + state,
+		URL:       buildLoginConnectURL(req.BaseURL, state),
 		State:     state,
 		ExpiresAt: expiresAt,
 	})
@@ -191,9 +273,7 @@ func (a *application) handleAuthLoginPoll(raw []byte) []byte {
 	sess, exists := a.loginSessions[state]
 	if !exists || now.After(sess.expiresAt) {
 		if exists {
-			if sess.authDir != "" {
-				_ = os.Remove(a.oauthCallbackFilePath(sess.authDir, state))
-			}
+			a.removeSessionCallbackFiles(sess)
 			delete(a.loginSessions, state)
 		}
 		a.loginMu.Unlock()
@@ -215,12 +295,25 @@ func (a *application) handleAuthLoginPoll(raw []byte) []byte {
 		})
 	}
 	authDir := sess.authDir
-	if reqDir := normalizeDirPath(req.Host.AuthDir); reqDir != "" {
+	if reqDir := normalizeDirPath(req.Host.AuthDir); reqDir != "" && reqDir != authDir {
 		authDir = reqDir
 		sess.authDir = reqDir
+		sess.authDirs = append(sess.authDirs, reqDir)
 	}
-	callbackPath := a.oauthCallbackFilePath(authDir, state)
-	if _, statErr := os.Lstat(callbackPath); os.IsNotExist(statErr) {
+	// Look for callback file in current authDir first, then any prior authDir
+	// recorded for this session so an auth-dir reload never orphans plaintext keys.
+	callbackPath := ""
+	for _, dir := range append([]string{authDir}, sess.authDirs...) {
+		if dir == "" {
+			continue
+		}
+		p := a.oauthCallbackFilePath(dir, state)
+		if _, statErr := os.Lstat(p); statErr == nil {
+			callbackPath = p
+			break
+		}
+	}
+	if callbackPath == "" {
 		a.loginMu.Unlock()
 		return okEnvelope(pluginapi.AuthLoginPollResponse{
 			Status:  pluginapi.AuthLoginStatusPending,
@@ -241,8 +334,6 @@ func (a *application) handleAuthLoginPoll(raw []byte) []byte {
 		return okEnvelope(resp)
 	}
 
-	// Read callback file and immediately unlink it before any network I/O so
-	// the raw API key never lingers in a temporary callback file on disk.
 	rawCB, readErr := readRegularFileLimited(callbackPath, maxCallbackBytes)
 	_ = os.Remove(callbackPath)
 	if readErr != nil {
@@ -291,6 +382,21 @@ func (a *application) handleAuthLoginPoll(raw []byte) []byte {
 			Message: "label must be 256 bytes or fewer",
 		})
 	}
+	fp := juice.KeyFingerprint(apiKey)
+
+	// Reject duplicates BEFORE any upstream egress so a duplicate submission
+	// cannot bypass a saved per-account proxy.
+	if dupMsg, scanErr := a.findLoginDuplicateByFingerprint(authDir, fp); scanErr != nil {
+		return finish(pluginapi.AuthLoginPollResponse{
+			Status:  pluginapi.AuthLoginStatusError,
+			Message: scanErr.Error(),
+		})
+	} else if dupMsg != "" {
+		return finish(pluginapi.AuthLoginPollResponse{
+			Status:  pluginapi.AuthLoginStatusError,
+			Message: dupMsg,
+		})
+	}
 
 	snapCfg := a.operationalHostSnapshotFull()
 	if !snapCfg.operational {
@@ -299,8 +405,6 @@ func (a *application) handleAuthLoginPoll(raw []byte) []byte {
 			Message: snapCfg.reason,
 		})
 	}
-	// Use req.Host.ProxyURL (which already carries any explicit CPA OAuth
-	// session proxy override) without mutating cachedHostProxy.
 	verifyProxy := a.resolveProxyURL(snapCfg.cfg, "", req.Host.ProxyURL, true)
 	client, err := juice.NewClientWithProxy(snapCfg.cfg.BaseURL, verifyProxy)
 	if err != nil {
@@ -318,38 +422,55 @@ func (a *application) handleAuthLoginPoll(raw []byte) []byte {
 			Message: "failed to verify Juice API key: " + juice.SanitizeMessage(err.Error()),
 		})
 	}
+
+	// Revalidate configuration, proxy, and auth directory after GetAccount so
+	// a hot reload during verification cannot commit a stale-route result.
+	postSnap := a.operationalHostSnapshotFull()
+	_, postCachedDir := a.getCachedHostInfo()
+	normPostDir := normalizeDirPath(postCachedDir)
+	if !postSnap.operational || postSnap.epoch != snapCfg.epoch ||
+		postSnap.cfg.BaseURL != snapCfg.cfg.BaseURL ||
+		(postSnap.awaiting && !snapCfg.awaiting) ||
+		(normPostDir != "" && normPostDir != authDir) ||
+		a.effectivePostProxy(postSnap.cfg, "", req.Host.ProxyURL, postSnap.cachedProxy, snapCfg.hostGen, postSnap.hostGen) != verifyProxy {
+		return finish(pluginapi.AuthLoginPollResponse{
+			Status:  pluginapi.AuthLoginStatusError,
+			Message: "plugin or proxy configuration changed while verifying account; click Start over to retry",
+		})
+	}
+
 	if label == "" {
 		label = strings.TrimSpace(accSnap.Auth.Name)
 	}
-	fp := juice.KeyFingerprint(apiKey)
 	prefix := juice.SanitizeKeyPrefix(apiKey)
-	fileName := juice.AuthFileName(accSnap.Auth.ID, apiKey)
+	baseFileName := juice.AuthFileName(accSnap.Auth.ID, apiKey)
 
-	// Serialize against POST /v0/management/cpa-juice/accounts and scan CPA +
-	// disk for duplicates or filename collisions before returning Success.
+	// Serialize against POST /v0/management/cpa-juice/accounts, re-check
+	// duplicates, pick a verified unused filename, and reserve both filename
+	// and fingerprint until CPA persists the record.
 	a.addMu.Lock()
 	defer a.addMu.Unlock()
 
-	if dupMsg, collided, scanErr := a.checkLoginDuplicatesAndCollision(authDir, fileName, fp); scanErr != nil {
+	if _, fpReserved := a.isLoginReserved("", fp); fpReserved {
+		return finish(pluginapi.AuthLoginPollResponse{
+			Status:  pluginapi.AuthLoginStatusError,
+			Message: "This Juice API key is already being saved by another login; retry shortly",
+		})
+	}
+	fileName, dupMsg, scanErr := a.selectUniqueLoginFileName(authDir, baseFileName, fp)
+	if scanErr != nil {
 		return finish(pluginapi.AuthLoginPollResponse{
 			Status:  pluginapi.AuthLoginStatusError,
 			Message: scanErr.Error(),
 		})
-	} else if dupMsg != "" {
+	}
+	if dupMsg != "" {
 		return finish(pluginapi.AuthLoginPollResponse{
 			Status:  pluginapi.AuthLoginStatusError,
 			Message: dupMsg,
 		})
-	} else if collided {
-		// Disambiguate filename so CPA's savePluginLoginRecords never overwrites
-		// a different credential occupying the default filename.
-		base := strings.TrimSuffix(fileName, ".json")
-		fileName = fmt.Sprintf("%s-%s.json", base, fp[:6])
 	}
 
-	// Leave StoredAuth.ProxyURL and AuthData.ProxyURL empty so CPA stamps any
-	// explicit OAuth session proxy and never bakes CPA's global proxy-url into
-	// individual auth files.
 	stored := juice.StoredAuth{
 		Type:   juice.ProviderID,
 		APIKey: apiKey,
@@ -364,6 +485,7 @@ func (a *application) handleAuthLoginPoll(raw []byte) []byte {
 	}
 
 	postNow := a.now()
+	a.reserveLoginCommit(fileName, fp, postNow.Add(loginReserveTTL))
 	st := juice.BuildAccountState(fileName, label, prefix, &accSnap, snapCfg.cfg, postNow)
 	preFence, _ := a.tracker.BeginRefreshObservation(fileName, 0, postNow)
 	if _, authFence, adopted := a.tracker.AdoptVerifiedKey(fileName, fp, preFence, postNow); adopted {
@@ -416,27 +538,69 @@ func parseLoginCallbackCode(code string) (apiKey, label string) {
 	return trimmed, ""
 }
 
-func (a *application) checkLoginDuplicatesAndCollision(authDir, fileName, fp string) (dupMsg string, collided bool, err error) {
+func (a *application) findLoginDuplicateByFingerprint(authDir, fp string) (string, error) {
+	_, dupMsg, err := a.scanAuthInventoryForLogin(authDir, fp)
+	if err != nil || dupMsg != "" {
+		return dupMsg, err
+	}
+	if _, fpReserved := a.isLoginReserved("", fp); fpReserved {
+		return "This Juice API key is already being saved by another login; retry shortly", nil
+	}
+	return "", nil
+}
+
+func (a *application) selectUniqueLoginFileName(authDir, baseFileName, fp string) (string, string, error) {
+	occupied, dupMsg, err := a.scanAuthInventoryForLogin(authDir, fp)
+	if err != nil || dupMsg != "" {
+		return "", dupMsg, err
+	}
+	isTaken := func(name string) bool {
+		if _, ok := occupied[strings.ToLower(name)]; ok {
+			return true
+		}
+		fileRes, _ := a.isLoginReserved(name, "")
+		return fileRes
+	}
+	if !isTaken(baseFileName) {
+		return baseFileName, "", nil
+	}
+	stem := strings.TrimSuffix(baseFileName, ".json")
+	cand := fmt.Sprintf("%s-%s.json", stem, fp[:6])
+	if !isTaken(cand) {
+		return cand, "", nil
+	}
+	for i := 2; i <= 100; i++ {
+		cand = fmt.Sprintf("%s-%s-%d.json", stem, fp[:6], i)
+		if !isTaken(cand) {
+			return cand, "", nil
+		}
+	}
+	return "", "", fmt.Errorf("unable to allocate unique auth filename for %s", baseFileName)
+}
+
+func (a *application) scanAuthInventoryForLogin(authDir, fp string) (occupied map[string]struct{}, dupMsg string, err error) {
 	normDir := normalizeDirPath(authDir)
-	targetPath := normalizeDirPath(filepath.Join(normDir, fileName))
+	occupied = make(map[string]struct{})
 
 	if a.host != nil {
 		var listResp struct {
 			Files []pluginapi.HostAuthFileEntry `json:"files"`
 		}
 		if listErr := a.host(pluginabi.MethodHostAuthList, struct{}{}, &listResp); listErr != nil {
-			return "", false, fmt.Errorf("unable to inspect existing auth files: %w", listErr)
+			return nil, "", fmt.Errorf("unable to inspect existing auth files: %w", listErr)
 		}
 		for _, f := range listResp.Files {
 			if p := strings.TrimSpace(f.Path); p != "" {
 				if normDir != "" && !isPathWithinDir(p, normDir) {
 					continue
 				}
-				if normalizeDirPath(p) == targetPath {
-					collided = true
+				if rel, rErr := filepath.Rel(normDir, normalizeDirPath(p)); rErr == nil {
+					occupied[strings.ToLower(filepath.ToSlash(rel))] = struct{}{}
 				}
-			} else if strings.EqualFold(f.Name, fileName) {
-				collided = true
+				occupied[strings.ToLower(filepath.Base(p))] = struct{}{}
+			}
+			if f.Name != "" {
+				occupied[strings.ToLower(f.Name)] = struct{}{}
 			}
 			if !strings.EqualFold(f.Provider, juice.ProviderID) && !strings.EqualFold(f.Type, juice.ProviderID) {
 				continue
@@ -446,11 +610,11 @@ func (a *application) checkLoginDuplicatesAndCollision(authDir, fileName, fp str
 				if os.IsNotExist(rErr) || strings.Contains(rErr.Error(), "exceeds") {
 					continue
 				}
-				return "", false, fmt.Errorf("unable to read existing Juice auth file for duplicate check")
+				return nil, "", fmt.Errorf("unable to read existing Juice auth file for duplicate check")
 			}
 			parsed, matched, blockErr := storedAuthMatchesOrBlocksKey(rawJSON, fp)
 			if blockErr != nil {
-				return "", false, blockErr
+				return nil, "", blockErr
 			}
 			if matched {
 				name := f.Name
@@ -458,9 +622,9 @@ func (a *application) checkLoginDuplicatesAndCollision(authDir, fileName, fp str
 					name = f.ID
 				}
 				if f.Disabled || parsed.Disabled {
-					return fmt.Sprintf("This Juice API key is already registered in %s (disabled)", name), false, nil
+					return occupied, fmt.Sprintf("This Juice API key is already registered in %s (disabled)", name), nil
 				}
-				return fmt.Sprintf("This Juice API key is already registered in %s", name), false, nil
+				return occupied, fmt.Sprintf("This Juice API key is already registered in %s", name), nil
 			}
 		}
 	}
@@ -469,9 +633,8 @@ func (a *application) checkLoginDuplicatesAndCollision(authDir, fileName, fp str
 		var diskDup string
 		var diskErr error
 		walkErr := walkAuthJSONFiles(normDir, func(fullPath, relName string) error {
-			if normalizeDirPath(fullPath) == targetPath {
-				collided = true
-			}
+			occupied[strings.ToLower(relName)] = struct{}{}
+			occupied[strings.ToLower(filepath.Base(fullPath))] = struct{}{}
 			rawDisk, rErr := readRegularFileLimited(fullPath, maxAuthFileBytes)
 			if rErr != nil {
 				if os.IsNotExist(rErr) || strings.Contains(rErr.Error(), "exceeds") {
@@ -496,14 +659,14 @@ func (a *application) checkLoginDuplicatesAndCollision(authDir, fileName, fp str
 			return nil
 		})
 		if diskErr != nil {
-			return "", false, diskErr
+			return nil, "", diskErr
 		}
 		if walkErr != nil {
-			return "", false, fmt.Errorf("unable to scan auth directory for duplicate check: %w", walkErr)
+			return nil, "", fmt.Errorf("unable to scan auth directory for duplicate check: %w", walkErr)
 		}
 		if diskDup != "" {
-			return diskDup, false, nil
+			return occupied, diskDup, nil
 		}
 	}
-	return "", collided, nil
+	return occupied, "", nil
 }
