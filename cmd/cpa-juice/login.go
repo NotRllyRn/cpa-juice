@@ -21,10 +21,10 @@ import (
 )
 
 const (
-	loginSessionTTL     = 10 * time.Minute
-	loginReserveTTL     = 30 * time.Second
+	loginSessionTTL     = 30 * time.Minute
 	maxLoginSessions    = 64
 	maxCallbackBytes    = 16 << 10
+	staleCallbackAge    = 5 * time.Minute
 	loginConnectRelPath = "/v0/resource/plugins/cpa-juice/status"
 )
 
@@ -86,9 +86,45 @@ func (a *application) purgeExpiredLoginSessionsLocked(now time.Time) {
 }
 
 func (a *application) purgeExpiredLoginSessions() {
+	now := a.now()
 	a.loginMu.Lock()
-	a.purgeExpiredLoginSessionsLocked(a.now())
+	a.purgeExpiredLoginSessionsLocked(now)
+	activeStates := make(map[string]struct{}, len(a.loginSessions))
+	for st, sess := range a.loginSessions {
+		if sess != nil && !sess.done {
+			activeStates[st] = struct{}{}
+		}
+	}
 	a.loginMu.Unlock()
+
+	// Sweep any orphaned/late .oauth-juice-*.oauth files on disk whose session
+	// is no longer active so plaintext API keys never linger on disk.
+	_, cachedDir := a.getCachedHostInfo()
+	normDir := normalizeDirPath(cachedDir)
+	if normDir == "" {
+		return
+	}
+	entries, err := os.ReadDir(normDir)
+	if err != nil {
+		return
+	}
+	prefix := fmt.Sprintf(".oauth-%s-", juice.ProviderID)
+	for _, e := range entries {
+		if e.IsDir() {
+			continue
+		}
+		name := e.Name()
+		if !strings.HasPrefix(name, prefix) || !strings.HasSuffix(name, ".oauth") {
+			continue
+		}
+		st := strings.TrimSuffix(strings.TrimPrefix(name, prefix), ".oauth")
+		if _, active := activeStates[st]; active {
+			continue
+		}
+		if info, statErr := e.Info(); statErr == nil && now.Sub(info.ModTime()) >= staleCallbackAge {
+			_ = os.Remove(filepath.Join(normDir, name))
+		}
+	}
 }
 
 func (a *application) clearLoginSessions() {
@@ -384,8 +420,12 @@ func (a *application) handleAuthLoginPoll(raw []byte) []byte {
 	}
 	fp := juice.KeyFingerprint(apiKey)
 
-	// Reject duplicates BEFORE any upstream egress so a duplicate submission
-	// cannot bypass a saved per-account proxy.
+	// Serialize duplicate check, verification, filename allocation, and
+	// reservation against POST /v0/management/cpa-juice/accounts so concurrent
+	// adds cannot bypass a newly saved per-account proxy or race filenames.
+	a.addMu.Lock()
+	defer a.addMu.Unlock()
+
 	if dupMsg, scanErr := a.findLoginDuplicateByFingerprint(authDir, fp); scanErr != nil {
 		return finish(pluginapi.AuthLoginPollResponse{
 			Status:  pluginapi.AuthLoginStatusError,
@@ -423,33 +463,11 @@ func (a *application) handleAuthLoginPoll(raw []byte) []byte {
 		})
 	}
 
-	// Revalidate configuration, proxy, and auth directory after GetAccount so
-	// a hot reload during verification cannot commit a stale-route result.
-	postSnap := a.operationalHostSnapshotFull()
-	_, postCachedDir := a.getCachedHostInfo()
-	normPostDir := normalizeDirPath(postCachedDir)
-	if !postSnap.operational || postSnap.epoch != snapCfg.epoch ||
-		postSnap.cfg.BaseURL != snapCfg.cfg.BaseURL ||
-		(postSnap.awaiting && !snapCfg.awaiting) ||
-		(normPostDir != "" && normPostDir != authDir) ||
-		a.effectivePostProxy(postSnap.cfg, "", req.Host.ProxyURL, postSnap.cachedProxy, snapCfg.hostGen, postSnap.hostGen) != verifyProxy {
-		return finish(pluginapi.AuthLoginPollResponse{
-			Status:  pluginapi.AuthLoginStatusError,
-			Message: "plugin or proxy configuration changed while verifying account; click Start over to retry",
-		})
-	}
-
 	if label == "" {
 		label = strings.TrimSpace(accSnap.Auth.Name)
 	}
 	prefix := juice.SanitizeKeyPrefix(apiKey)
 	baseFileName := juice.AuthFileName(accSnap.Auth.ID, apiKey)
-
-	// Serialize against POST /v0/management/cpa-juice/accounts, re-check
-	// duplicates, pick a verified unused filename, and reserve both filename
-	// and fingerprint until CPA persists the record.
-	a.addMu.Lock()
-	defer a.addMu.Unlock()
 
 	if _, fpReserved := a.isLoginReserved("", fp); fpReserved {
 		return finish(pluginapi.AuthLoginPollResponse{
@@ -484,8 +502,29 @@ func (a *application) handleAuthLoginPoll(raw []byte) []byte {
 		})
 	}
 
+	// Revalidate configuration, proxy, and auth directory under a.mu.RLock
+	// immediately before reserving filename/fingerprint and adopting into tracker.
+	a.mu.RLock()
+	normPostDir := normalizeDirPath(a.cachedAuthDir)
+	postProxy := a.effectivePostProxy(a.cfg, "", req.Host.ProxyURL, a.cachedHostProxy, snapCfg.hostGen, a.hostSummaryGen)
+	if a.stopping || !a.hasValidConfig || !a.cfg.Enabled ||
+		a.tracker.Epoch() != snapCfg.epoch ||
+		a.cfg.BaseURL != snapCfg.cfg.BaseURL ||
+		(a.awaitingHostSummary && !snapCfg.awaiting) ||
+		(normPostDir != "" && normPostDir != authDir) ||
+		postProxy != verifyProxy {
+		a.mu.RUnlock()
+		return finish(pluginapi.AuthLoginPollResponse{
+			Status:  pluginapi.AuthLoginStatusError,
+			Message: "plugin or proxy configuration changed while verifying account; click Start over to retry",
+		})
+	}
 	postNow := a.now()
-	a.reserveLoginCommit(fileName, fp, postNow.Add(loginReserveTTL))
+	reserveUntil := sess.expiresAt
+	if reserveUntil.Before(postNow.Add(loginSessionTTL)) {
+		reserveUntil = postNow.Add(loginSessionTTL)
+	}
+	a.reserveLoginCommit(fileName, fp, reserveUntil)
 	st := juice.BuildAccountState(fileName, label, prefix, &accSnap, snapCfg.cfg, postNow)
 	preFence, _ := a.tracker.BeginRefreshObservation(fileName, 0, postNow)
 	if _, authFence, adopted := a.tracker.AdoptVerifiedKey(fileName, fp, preFence, postNow); adopted {
@@ -493,6 +532,7 @@ func (a *application) handleAuthLoginPoll(raw []byte) []byte {
 		_, _ = a.tracker.RecordAccount(fileName, label, prefix, fp, accSnap, authFence, postNow)
 		a.tracker.MarkPendingRegistration(fileName, postNow.Add(15*time.Second))
 	}
+	a.mu.RUnlock()
 
 	if label == "" {
 		label = strings.TrimSuffix(fileName, ".json")
