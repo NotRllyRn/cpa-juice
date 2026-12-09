@@ -187,6 +187,9 @@ func (a *application) handleAddAccount(baseCtx context.Context, hostCallbackID s
 		return mgmtJSON(http.StatusBadRequest, map[string]string{"error": "proxy_url must be 2048 bytes or fewer"})
 	}
 	fp := juice.KeyFingerprint(apiKey)
+	if _, fpRes := a.isLoginReserved("", fp); fpRes {
+		return mgmtJSON(http.StatusConflict, map[string]string{"error": "account save in progress via OAuth login; retry"})
+	}
 	verifyProxyURL := proxyURL
 	if verifyProxyURL == "" {
 		savedProxy, lookupErr := a.findExistingProxyForKey(fp)

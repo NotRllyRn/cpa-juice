@@ -621,7 +621,10 @@ func (a *application) handleQuotaFetch(raw []byte) []byte {
 		if s.fence.Epoch != 0 && s.fence.Epoch != a.tracker.Epoch() {
 			return supersededErr()
 		}
-		return okEnvelope(buildQuotaResponse(juice.BuildAccountState(s.authID, "", s.prefix, &snap, s.cfg, a.now())))
+		st := juice.BuildAccountState(s.authID, "", s.prefix, &snap, s.cfg, a.now())
+		st.Enabled = false
+		st.State = juice.StateDisabled
+		return okEnvelope(buildQuotaResponse(st))
 	}
 	st, accepted := a.tracker.RecordAccount(s.authID, "", s.prefix, s.fp, snap, s.fence, a.now())
 	if !accepted {

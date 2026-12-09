@@ -40,6 +40,7 @@ type application struct {
 	loginSessions       map[string]*loginSession
 	reservedLoginFiles  map[string]time.Time
 	reservedLoginFPs    map[string]time.Time
+	recentAuthDirs      map[string]time.Time
 	cfg                 juice.Config
 	configErr           string
 	hasValidConfig      bool
@@ -136,14 +137,18 @@ func (a *application) operationalHostSnapshot() (juice.Config, uint64, string, b
 
 // recordHostSummary updates cached host proxy (including clears to "") and auth-dir.
 func (a *application) recordHostSummary(host pluginapi.HostConfigSummary) {
+	authDir := strings.TrimSpace(host.AuthDir)
 	a.mu.Lock()
 	a.cachedHostProxy = strings.TrimSpace(host.ProxyURL)
-	if authDir := strings.TrimSpace(host.AuthDir); authDir != "" {
+	if authDir != "" {
 		a.cachedAuthDir = authDir
 	}
 	a.awaitingHostSummary = false
 	a.hostSummaryGen++
 	a.mu.Unlock()
+	if authDir != "" {
+		a.trackRecentAuthDir(authDir)
+	}
 }
 
 func (a *application) isAwaitingHostSummary() bool {

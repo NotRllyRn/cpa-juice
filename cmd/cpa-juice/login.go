@@ -85,6 +85,20 @@ func (a *application) purgeExpiredLoginSessionsLocked(now time.Time) {
 	}
 }
 
+func (a *application) trackRecentAuthDir(dir string) {
+	norm := normalizeDirPath(dir)
+	if norm == "" {
+		return
+	}
+	now := a.now()
+	a.loginMu.Lock()
+	if a.recentAuthDirs == nil {
+		a.recentAuthDirs = make(map[string]time.Time)
+	}
+	a.recentAuthDirs[norm] = now.Add(loginSessionTTL)
+	a.loginMu.Unlock()
+}
+
 func (a *application) purgeExpiredLoginSessions() {
 	now := a.now()
 	a.loginMu.Lock()
@@ -95,34 +109,40 @@ func (a *application) purgeExpiredLoginSessions() {
 			activeStates[st] = struct{}{}
 		}
 	}
+	sweepDirs := make(map[string]struct{}, len(a.recentAuthDirs)+1)
+	for dir, exp := range a.recentAuthDirs {
+		sweepDirs[dir] = struct{}{}
+		if now.After(exp) {
+			delete(a.recentAuthDirs, dir)
+		}
+	}
 	a.loginMu.Unlock()
 
-	// Sweep any orphaned/late .oauth-juice-*.oauth files on disk whose session
-	// is no longer active so plaintext API keys never linger on disk.
 	_, cachedDir := a.getCachedHostInfo()
-	normDir := normalizeDirPath(cachedDir)
-	if normDir == "" {
-		return
-	}
-	entries, err := os.ReadDir(normDir)
-	if err != nil {
-		return
+	if normDir := normalizeDirPath(cachedDir); normDir != "" {
+		sweepDirs[normDir] = struct{}{}
 	}
 	prefix := fmt.Sprintf(".oauth-%s-", juice.ProviderID)
-	for _, e := range entries {
-		if e.IsDir() {
+	for dir := range sweepDirs {
+		entries, err := os.ReadDir(dir)
+		if err != nil {
 			continue
 		}
-		name := e.Name()
-		if !strings.HasPrefix(name, prefix) || !strings.HasSuffix(name, ".oauth") {
-			continue
-		}
-		st := strings.TrimSuffix(strings.TrimPrefix(name, prefix), ".oauth")
-		if _, active := activeStates[st]; active {
-			continue
-		}
-		if info, statErr := e.Info(); statErr == nil && now.Sub(info.ModTime()) >= staleCallbackAge {
-			_ = os.Remove(filepath.Join(normDir, name))
+		for _, e := range entries {
+			if e.IsDir() {
+				continue
+			}
+			name := e.Name()
+			if !strings.HasPrefix(name, prefix) || !strings.HasSuffix(name, ".oauth") {
+				continue
+			}
+			st := strings.TrimSuffix(strings.TrimPrefix(name, prefix), ".oauth")
+			if _, active := activeStates[st]; active {
+				continue
+			}
+			if info, statErr := e.Info(); statErr == nil && now.Sub(info.ModTime()) >= staleCallbackAge {
+				_ = os.Remove(filepath.Join(dir, name))
+			}
 		}
 	}
 }
@@ -260,6 +280,10 @@ func (a *application) handleAuthLoginStart(raw []byte) []byte {
 		createdAt: now,
 		expiresAt: expiresAt,
 	}
+	if a.recentAuthDirs == nil {
+		a.recentAuthDirs = make(map[string]time.Time)
+	}
+	a.recentAuthDirs[authDir] = expiresAt
 	a.loginMu.Unlock()
 
 	return okEnvelope(pluginapi.AuthLoginStartResponse{
